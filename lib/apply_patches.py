@@ -6,6 +6,8 @@ primitive's GraphName argument.
 """
 import unreal
 
+from .meta_schemas import validate_meta, MetaValidationError
+
 
 S = unreal.BPGraphSurgery
 
@@ -109,7 +111,13 @@ def _apply_one(bp, p, id_map, use_deferred=False):
     graph = p.get("graph", "")
 
     if op == "add_node":
-        actual = _add_node_dispatch(bp, graph, p["class"], p.get("meta", {}), p["pos"])
+        cls = p["class"]
+        meta = p.get("meta", {}) or {}
+        try:
+            validate_meta(cls, meta)
+        except MetaValidationError as ve:
+            raise UnsupportedOp(str(ve))
+        actual = _add_node_dispatch(bp, graph, cls, meta, p["pos"])
         id_map[(graph, p["id"])] = actual
         return
 
@@ -131,6 +139,20 @@ def _apply_one(bp, p, id_map, use_deferred=False):
     if op == "set_default_text":
         S.set_pin_default_text(bp, graph, _resolve(id_map, graph, p["id"]),
                                unreal.Name(p["pin"]), str(p["text"]))
+        return
+
+    if op == "set_pin_meta":
+        # P2-B.2: visual / pin attribute changes. -1 = leave-alone, 0 = false, 1 = true.
+        fields = p.get("fields", {}) or {}
+        adv  = 1 if fields.get("advanced") else (0 if "advanced" in fields else -1)
+        hid  = 1 if fields.get("hidden")   else (0 if "hidden"   in fields else -1)
+        orph = 1 if fields.get("orphaned") else (0 if "orphaned" in fields else -1)
+        fname = str(fields.get("friendly_name", ""))
+        actual = _resolve(id_map, graph, p["id"])
+        if not S.set_pin_meta(bp, graph, actual, unreal.Name(p["pin"]), adv, hid, orph, fname):
+            raise UnsupportedOp(
+                f"set_pin_meta failed: {actual}.{p['pin']} fields={fields}"
+            )
         return
 
     if op == "connect":
@@ -176,12 +198,46 @@ def _apply_one(bp, p, id_map, use_deferred=False):
         # Currently only variable rebind (K2Node_VariableGet/Set) is supported.
         cls = p.get("class", "")
         meta = p.get("meta", {}) or {}
+        # Validate first — catches typos like meta={"variabel": "X"} cleanly.
+        try:
+            # set_node_meta carries a partial meta dict (only the changed keys),
+            # so use a relaxed validation that only enforces type, not "required".
+            for k, v in meta.items():
+                schema = __import__("lib.meta_schemas", fromlist=["META_SCHEMAS"]).META_SCHEMAS.get(cls)
+                if schema is None:
+                    break
+                if k in (set(schema.get("string", [])) | set(schema.get("name_like", []))):
+                    if v is not None and not isinstance(v, str):
+                        raise MetaValidationError(
+                            f"{cls}: set_node_meta[{k!r}] must be a string, got {type(v).__name__}"
+                        )
+        except MetaValidationError as ve:
+            raise UnsupportedOp(str(ve))
         actual = _resolve(id_map, graph, p["id"])
         if cls in ("K2Node_VariableGet", "K2Node_VariableSet") and "variable" in meta:
             if not S.set_variable_node_reference(bp, graph, actual, unreal.Name(meta["variable"])):
                 raise UnsupportedOp(
                     f"set_variable_node_reference returned false for "
                     f"{cls} {actual} → {meta['variable']!r}"
+                )
+            return
+        # P2-Z: K2Node_CallFunction (and subclasses) — function reference rewrite.
+        callfn_classes = (
+            "K2Node_CallFunction", "K2Node_CallArrayFunction",
+            "K2Node_CallMaterialParameterCollectionFunction",
+            "K2Node_CommutativeAssociativeBinaryOperator",
+            "K2Node_CallParentFunction", "K2Node_Message",
+        )
+        if cls in callfn_classes and "function" in meta:
+            full = str(meta["function"])
+            idx = full.rfind(".")
+            if idx < 0:
+                raise UnsupportedOp(f"set_node_meta {cls}: meta.function malformed: {full}")
+            class_path = full[:idx]
+            func_name = unreal.Name(full[idx + 1:])
+            if not S.set_call_function_reference(bp, graph, actual, class_path, func_name):
+                raise UnsupportedOp(
+                    f"set_call_function_reference returned false for {cls} {actual} → {full}"
                 )
             return
         raise UnsupportedOp(f"set_node_meta unsupported for class {cls!r} (meta={meta})")
@@ -287,6 +343,22 @@ def _meta_call_function(meta):
     return (full[:idx], unreal.Name(full[idx + 1:]))
 
 
+def _meta_call_function_by_class(node_class):
+    """Closure factory for CallFunction subclasses (P2-D).
+
+    Produces an args tuple compatible with `add_node_from_function_by_class`:
+    (k2node_class_path, function_class_path, function_name).
+    """
+    k2node_path = f"/Script/BlueprintGraph.{node_class}"
+    def fn(meta):
+        full = meta.get("function", "")
+        idx = full.rfind(".")
+        if idx < 0:
+            raise UnsupportedOp(f"{node_class} meta.function malformed: {full}")
+        return (k2node_path, full[:idx], unreal.Name(full[idx + 1:]))
+    return fn
+
+
 def _meta_component_bound_event(meta):
     return (
         unreal.Name(meta.get("component_name", "")),
@@ -341,6 +413,32 @@ _K2NODE_DISPATCH = {
     "K2Node_GetArrayItem":         ("add_node_get_array_item",        _no_meta),
     "K2Node_PromotableOperator":   ("add_node_promotable_operator",   _name_from("operator")),
     "K2Node_FormatText":           ("add_node_format_text",           _str_from("format")),
+
+    # P2-D — CallFunction variants (share the generic adder).
+    "K2Node_CallArrayFunction": (
+        "add_node_from_function_by_class",
+        _meta_call_function_by_class("K2Node_CallArrayFunction"),
+    ),
+    "K2Node_CallMaterialParameterCollectionFunction": (
+        "add_node_from_function_by_class",
+        _meta_call_function_by_class("K2Node_CallMaterialParameterCollectionFunction"),
+    ),
+    "K2Node_CommutativeAssociativeBinaryOperator": (
+        "add_node_from_function_by_class",
+        _meta_call_function_by_class("K2Node_CommutativeAssociativeBinaryOperator"),
+    ),
+    "K2Node_CallParentFunction": (
+        "add_node_from_function_by_class",
+        _meta_call_function_by_class("K2Node_CallParentFunction"),
+    ),
+    "K2Node_Message": (
+        "add_node_from_function_by_class",
+        _meta_call_function_by_class("K2Node_Message"),
+    ),
+
+    # P2-D — non-CallFunction common nodes.
+    "K2Node_ExecutionSequence":    ("add_node_execution_sequence",    _no_meta),
+    "K2Node_MakeArray":            ("add_node_make_array",            _no_meta),
 }
 
 

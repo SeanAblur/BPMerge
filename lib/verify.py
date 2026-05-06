@@ -175,16 +175,22 @@ def verify_patches_reflected(result_ir, patches, id_map):
             to_actual = _resolve(graph, p["to"][0])
             links = result_ir.get("graphs", {}).get(graph, {}).get("links", [])
             # Multi-link fan-out: same (from, to) can appear more than once. Prefer
-            # links whose from_idx matches the patch's; otherwise fall back to plain from/to match.
+            # links whose from_idx matches the patch's; otherwise fall back to a
+            # plain from/to match (idx-agnostic). The plain-match fallback covers
+            # the case where ReconstructNode rewrites a node's pin and the
+            # surviving link ends up at a different fan-out index — value
+            # semantics are unchanged, only the visual order shifts.
             patch_idx = p.get("from_idx")
-            found = False
+            found_exact = False
+            found_plain = False
             for L in links:
                 if (L["from"][0] == from_actual and L["from"][1] == p["from"][1]
                         and L["to"][0] == to_actual and L["to"][1] == p["to"][1]):
+                    found_plain = True
                     if patch_idx is None or L.get("from_idx") == patch_idx:
-                        found = True
+                        found_exact = True
                         break
-            if not found:
+            if not found_exact and not found_plain:
                 issues.append(f"#{i} connect: {from_actual}.{p['from'][1]} -> {to_actual}.{p['to'][1]} missing in {graph} (idx={patch_idx})")
             continue
 
@@ -301,6 +307,25 @@ def verify_patches_reflected(result_ir, patches, id_map):
                     issues.append(
                         f"#{i} set_node_meta {actual}.meta[{k}]: "
                         f"{n.get('meta', {}).get(k)!r} != {v!r}"
+                    )
+            continue
+
+        if op == "set_pin_meta":
+            actual = _resolve(graph, p["id"])
+            n = _node(graph, actual)
+            if not n:
+                issues.append(f"#{i} set_pin_meta: node {actual!r} missing in {graph}")
+                continue
+            pin = n.get("pins", {}).get(p["pin"])
+            if not pin:
+                issues.append(f"#{i} set_pin_meta: pin {p['pin']!r} missing on {actual}")
+                continue
+            for k, v in (p.get("fields", {}) or {}).items():
+                # Default values for absent attrs: bool flags default False, friendly_name default "".
+                actual_v = pin.get(k, False if k in ("advanced", "hidden", "orphaned") else "")
+                if bool(actual_v) != bool(v) if k in ("advanced", "hidden", "orphaned") else actual_v != v:
+                    issues.append(
+                        f"#{i} set_pin_meta {actual}.{p['pin']}[{k}]: {actual_v!r} != {v!r}"
                     )
             continue
 

@@ -25,13 +25,9 @@ from lib.apply_patches import apply_patches, UnsupportedOp
 # Long-tail K2Node classes — most likely to appear in production UE 5.2 BPs but
 # NOT in the dispatch table of `_add_node_dispatch`. Each entry: (class, sample_meta).
 LONGTAIL_CLASSES = [
-    # Math / operators
-    ("K2Node_CommutativeAssociativeBinaryOperator", {"function": "/Script/Engine.KismetMathLibrary.Add_IntInt"}),
     # Flow control
-    ("K2Node_ExecutionSequence", {}),
     ("K2Node_DoOnce", {}),
     # Container / format
-    ("K2Node_MakeArray", {"element_type": "int"}),
     ("K2Node_MakeMap", {"key_type": "Name", "value_type": "int"}),
     ("K2Node_MakeSet", {"element_type": "Name"}),
     # UMG / spawning
@@ -84,6 +80,14 @@ SUPPORTED_CLASSES = [
     ("K2Node_GetArrayItem", {}),
     ("K2Node_PromotableOperator", {"operator": "Add_IntInt"}),
     ("K2Node_FormatText", {"format": "Hello {name}"}),
+    # P2-D additions
+    ("K2Node_CallArrayFunction", {"function": "/Script/Engine.KismetArrayLibrary.Array_Add"}),
+    ("K2Node_CallMaterialParameterCollectionFunction", {"function": "/Script/Engine.KismetMaterialLibrary.SetScalarParameterValue"}),
+    ("K2Node_CommutativeAssociativeBinaryOperator", {"function": "/Script/Engine.KismetMathLibrary.Add_IntInt"}),
+    ("K2Node_CallParentFunction", {"function": "/Script/Ablur.X.Y"}),
+    ("K2Node_Message", {"function": "/Script/Ablur.X.Y"}),
+    ("K2Node_ExecutionSequence", {}),
+    ("K2Node_MakeArray", {}),
 ]
 
 

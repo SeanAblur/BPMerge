@@ -43,6 +43,8 @@ static FString DumpEscape(const FString& In)
 #include "K2Node_GetArrayItem.h"
 #include "K2Node_PromotableOperator.h"
 #include "K2Node_FormatText.h"
+#include "K2Node_ExecutionSequence.h"
+#include "K2Node_MakeArray.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -698,6 +700,14 @@ bool UBPGraphSurgery::SetPinDefaultObject(UBlueprint* Blueprint, FString GraphNa
 	if (!Node) return false;
 	UEdGraphPin* Pin = Node->FindPin(PinName);
 	if (!Pin) return false;
+	// P2-Z: empty path means "clear the default object", not "look up empty
+	// path" (which would no-op and silently leave the previous default in place).
+	if (ObjectPath.IsEmpty())
+	{
+		Pin->DefaultObject = nullptr;
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+		return true;
+	}
 	UObject* Obj = FindObject<UObject>(nullptr, *ObjectPath);
 	if (!Obj) Obj = LoadObject<UObject>(nullptr, *ObjectPath);
 	if (!Obj) { UE_LOG(LogTemp, Error, TEXT("SetPinDefaultObject: object not found %s"), *ObjectPath); return false; }
@@ -1929,6 +1939,25 @@ FString UBPGraphSurgery::DumpAllAsJson(UBlueprint* Blueprint)
 				{
 					PinObj->SetStringField(TEXT("default_object"), P->DefaultObject->GetPathName());
 				}
+				// P2-B.2 — pin metadata depth. Visual / behavioural attributes that
+				// are part of the pin schema but not its connection/value. Emitted
+				// only when non-default to keep the IR diff minimal.
+				if (P->bAdvancedView)
+				{
+					PinObj->SetBoolField(TEXT("advanced"), true);
+				}
+				if (P->bHidden)
+				{
+					PinObj->SetBoolField(TEXT("hidden"), true);
+				}
+				if (P->bOrphanedPin)
+				{
+					PinObj->SetBoolField(TEXT("orphaned"), true);
+				}
+				if (!P->PinFriendlyName.IsEmpty())
+				{
+					PinObj->SetStringField(TEXT("friendly_name"), P->PinFriendlyName.ToString());
+				}
 				PinsObj->SetObjectField(P->PinName.ToString(), PinObj);
 
 				// Emit links from output pins only (graph link list dedup).
@@ -2251,6 +2280,136 @@ bool UBPGraphSurgery::SetVariableNodeReference(UBlueprint* Blueprint, FString Gr
 	else
 	{
 		return false; // not a variable node
+	}
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return true;
+}
+
+bool UBPGraphSurgery::SetCallFunctionReference(UBlueprint* Blueprint, FString GraphName, FString NodeName,
+                                               FString FunctionClassPath, FName FunctionName)
+{
+	if (!Blueprint) return false;
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return false;
+	UEdGraphNode* Node = nullptr;
+	for (UEdGraphNode* N : Graph->Nodes)
+	{
+		if (N && N->GetName() == NodeName) { Node = N; break; }
+	}
+	if (!Node) return false;
+	UK2Node_CallFunction* CF = Cast<UK2Node_CallFunction>(Node);
+	if (!CF) return false;
+	UClass* FuncCls = FindObject<UClass>(nullptr, *FunctionClassPath);
+	if (!FuncCls) FuncCls = LoadObject<UClass>(nullptr, *FunctionClassPath);
+	if (!FuncCls) return false;
+	UFunction* Fn = FuncCls->FindFunctionByName(FunctionName);
+	if (!Fn) return false;
+
+	// P2-Z: full pin reset. UE's ReconstructNode merges OldPins → NewPins by name,
+	// which leaves stranded pins from the previous function signature when the new
+	// function's signature differs (e.g. LaunchURL's `URL` pin survives a switch
+	// to PrepareForCapture). The compiler then errors on the orphaned pin.
+	// Burn down all current pins explicitly, then re-allocate from the new
+	// signature.
+	for (UEdGraphPin* OldPin : CF->Pins)
+	{
+		if (OldPin)
+		{
+			OldPin->BreakAllPinLinks(/*bNotifyNodes*/ true);
+		}
+	}
+	// Move pins to a holding array so RemovePin / GC can clean them up.
+	TArray<UEdGraphPin*> OldPinsCopy = CF->Pins;
+	CF->Pins.Empty();
+	for (UEdGraphPin* OldPin : OldPinsCopy)
+	{
+		if (OldPin)
+		{
+			OldPin->MarkAsGarbage();
+		}
+	}
+
+	CF->SetFromFunction(Fn);
+	CF->AllocateDefaultPins();
+	// ReconstructNode at this point is a no-op for pin shape (we already rebuilt
+	// from scratch), but it lets K2Node_CallFunction subclasses run any post-pin
+	// hooks they expect (e.g. ExpandNode setup).
+	CF->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return true;
+}
+
+FString UBPGraphSurgery::AddNodeFromFunctionByClass(UBlueprint* Blueprint, FString GraphName,
+                                                    FString K2NodeClassPath, FString FunctionClassPath,
+                                                    FName FunctionName, int32 PosX, int32 PosY)
+{
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return FString();
+	UClass* NodeCls = LoadClass<UK2Node>(nullptr, *K2NodeClassPath);
+	if (!NodeCls)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("AddNodeFromFunctionByClass: cannot resolve %s"), *K2NodeClassPath);
+		return FString();
+	}
+	UK2Node* Node = NewObject<UK2Node>(Graph, NodeCls);
+	if (UK2Node_CallFunction* CF = Cast<UK2Node_CallFunction>(Node))
+	{
+		UClass* FuncCls = !FunctionClassPath.IsEmpty()
+			? LoadClass<UObject>(nullptr, *FunctionClassPath)
+			: nullptr;
+		if (FuncCls && !FunctionName.IsNone())
+		{
+			CF->FunctionReference.SetExternalMember(FunctionName, FuncCls);
+		}
+	}
+	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	Node->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return Node->GetName();
+}
+
+FString UBPGraphSurgery::AddNodeExecutionSequence(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY)
+{
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return FString();
+	UK2Node_ExecutionSequence* Node = NewObject<UK2Node_ExecutionSequence>(Graph);
+	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return Node->GetName();
+}
+
+FString UBPGraphSurgery::AddNodeMakeArray(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY)
+{
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return FString();
+	UK2Node_MakeArray* Node = NewObject<UK2Node_MakeArray>(Graph);
+	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return Node->GetName();
+}
+
+bool UBPGraphSurgery::SetPinMeta(UBlueprint* Blueprint, FString GraphName, FString NodeName, FName PinName,
+                                 int32 AdvancedFlag, int32 HiddenFlag, int32 OrphanedFlag, FString FriendlyName)
+{
+	if (!Blueprint) return false;
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return false;
+	UEdGraphNode* Node = nullptr;
+	for (UEdGraphNode* N : Graph->Nodes)
+	{
+		if (N && N->GetName() == NodeName) { Node = N; break; }
+	}
+	if (!Node) return false;
+	UEdGraphPin* Pin = Node->FindPin(PinName);
+	if (!Pin) return false;
+
+	// -1 = leave unchanged. 0 / 1 = explicit set.
+	if (AdvancedFlag >= 0) Pin->bAdvancedView = (AdvancedFlag != 0);
+	if (HiddenFlag   >= 0) Pin->bHidden       = (HiddenFlag   != 0);
+	if (OrphanedFlag >= 0) Pin->bOrphanedPin  = (OrphanedFlag != 0);
+	if (!FriendlyName.IsEmpty())
+	{
+		Pin->PinFriendlyName = FText::FromString(FriendlyName);
 	}
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 	return true;

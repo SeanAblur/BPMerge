@@ -1,6 +1,50 @@
 """IR v5 diff — per-graph patch op sequence."""
 
 
+def _node_guid_rewrite(base_g, after_g):
+    """P2-C: when base and after share a NodeGuid under different ids, rewrite
+    after's id to match base's. The duplicate_asset / re-paste workflow keeps
+    NodeGuid stable but regenerates the auto-incremented suffix in node names,
+    which would otherwise show up in diff as remove_node + add_node.
+
+    Returns a new after_g dict with nodes (and links inside this graph) re-keyed.
+    Does not mutate the original argument.
+    """
+    base_by_guid = {}
+    for nid, n in base_g.get("nodes", {}).items():
+        g = n.get("guid")
+        if g:
+            base_by_guid[g] = nid
+
+    rename = {}  # after_id -> base_id when guids match and ids differ
+    for nid, n in after_g.get("nodes", {}).items():
+        g = n.get("guid")
+        if not g:
+            continue
+        target = base_by_guid.get(g)
+        if target and target != nid and target not in after_g.get("nodes", {}):
+            rename[nid] = target
+
+    if not rename:
+        return after_g
+
+    new_nodes = {}
+    for nid, n in after_g.get("nodes", {}).items():
+        new_nodes[rename.get(nid, nid)] = n
+    new_links = []
+    for L in after_g.get("links", []):
+        f0 = rename.get(L["from"][0], L["from"][0])
+        t0 = rename.get(L["to"][0],   L["to"][0])
+        nl = dict(L)
+        nl["from"] = [f0, L["from"][1]]
+        nl["to"]   = [t0, L["to"][1]]
+        new_links.append(nl)
+    out = dict(after_g)
+    out["nodes"] = new_nodes
+    out["links"] = new_links
+    return out
+
+
 # Node meta keys whose change is expressible as a `set_node_meta` patch.
 # The cpp side currently only supports rebind for K2Node_VariableGet/Set
 # (SetVariableNodeReference). Other classes' meta drift is left as silent
@@ -9,6 +53,16 @@
 _REBINDABLE_META_KEYS_BY_CLASS = {
     "K2Node_VariableGet": ("variable",),
     "K2Node_VariableSet": ("variable",),
+    # P2-Z: same-ID CallFunction nodes whose underlying UFunction was reassigned.
+    # The cpp `SetCallFunctionReference` does a full pin reset (BreakAllPinLinks
+    # + Pins.Empty + AllocateDefaultPins) so the new signature replaces the old
+    # without orphaning legacy pins.
+    "K2Node_CallFunction":                            ("function",),
+    "K2Node_CallArrayFunction":                       ("function",),
+    "K2Node_CallMaterialParameterCollectionFunction": ("function",),
+    "K2Node_CommutativeAssociativeBinaryOperator":    ("function",),
+    "K2Node_CallParentFunction":                      ("function",),
+    "K2Node_Message":                                 ("function",),
 }
 
 
@@ -38,6 +92,8 @@ def _diff_class_settings(base_cs, after_cs):
 
 
 def _diff_one_graph(graph_name, base_g, after_g):
+    # P2-C: rewrite after's node ids to match base when NodeGuid matches.
+    after_g = _node_guid_rewrite(base_g, after_g)
     base_nodes = base_g.get("nodes", {})
     after_nodes = after_g.get("nodes", {})
 
@@ -76,6 +132,7 @@ def _diff_one_graph(graph_name, base_g, after_g):
                     "id": nid, "pin": pname, "object_path": p["default_object"],
                 })
 
+    pin_meta_patches = []
     for nid in sorted(common):
         bn = base_nodes[nid]
         an = after_nodes[nid]
@@ -115,6 +172,21 @@ def _diff_one_graph(graph_name, base_g, after_g):
                     "op": "set_default_object", "graph": graph_name,
                     "id": nid, "pin": pname, "object_path": ap.get("default_object", ""),
                 })
+            # P2-B.2: pin metadata depth (advanced/hidden/orphaned/friendly_name).
+            # Emit one consolidated `set_pin_meta` patch per pin when any visual
+            # attribute changed — keeps the patch count modest. Default values
+            # (False / "") are reflected as explicit fields so apply can clear them.
+            pin_meta_changed = {}
+            for key in ("advanced", "hidden", "orphaned"):
+                if bool(bpin.get(key, False)) != bool(ap.get(key, False)):
+                    pin_meta_changed[key] = bool(ap.get(key, False))
+            if bpin.get("friendly_name", "") != ap.get("friendly_name", ""):
+                pin_meta_changed["friendly_name"] = ap.get("friendly_name", "")
+            if pin_meta_changed:
+                pin_meta_patches.append({
+                    "op": "set_pin_meta", "graph": graph_name,
+                    "id": nid, "pin": pname, "fields": pin_meta_changed,
+                })
 
     def link_key(L):
         # Include from_idx — links with different multi-link fan-out order are different keys (risk #4).
@@ -145,6 +217,7 @@ def _diff_one_graph(graph_name, base_g, after_g):
 
     return (
         add_patches + pos_patches + default_patches
+        + pin_meta_patches
         + meta_patches
         + connect_patches + disconnect_patches + remove_patches
     )
@@ -335,6 +408,7 @@ def diff_ir(base_ir, after_ir):
                     default_all.append(p)
                 elif op == "connect": conn_all.append(p)
                 elif op == "set_node_meta": meta_all.append(p)
+                elif op == "set_pin_meta": default_all.append(p)
             continue
 
         if in_base and not in_after:
@@ -356,6 +430,7 @@ def diff_ir(base_ir, after_ir):
             elif op == "disconnect": disc_all.append(p)
             elif op == "remove_node": rem_all.append(p)
             elif op == "set_node_meta": meta_all.append(p)
+            elif op == "set_pin_meta": default_all.append(p)  # apply with set_default* batch
 
     var_adds, var_sets, var_removes = _diff_variables(
         base_ir.get("variables", {}), after_ir.get("variables", {})

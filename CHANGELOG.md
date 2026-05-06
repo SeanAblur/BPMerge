@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+**P2-Z — same-id different-function rewrite + verify hardening:**
+- New cpp UFUNCTION `SetCallFunctionReference` — rewrites a `K2Node_CallFunction` (or subclass) to point at a different `UFunction`. Performs a *full* pin reset (BreakAllPinLinks → Pins.Empty → AllocateDefaultPins → ReconstructNode) so the new function's signature replaces the old without orphaned pins (which would otherwise survive `ReconstructNode`'s name-merge logic and break compile).
+- `set_node_meta` op now covers `K2Node_CallFunction` and its subclasses (CallArrayFunction, CallMaterialParameterCollectionFunction, CommutativeAssociativeBinaryOperator, CallParentFunction, Message). diff_ir generates the patch when meta.function changes between same-id nodes.
+- `SetPinDefaultObject` cpp helper: empty path now means *clear*, previously a no-op.
+- `verify_patches_reflected` connect matcher: accept a same-(from, to) plain match when from_idx differs (covers ReconstructNode shifting fan-out indices).
+
+**P2-D — K2Node coverage expansion (32 classes):**
+- New cpp UFUNCTIONs: `AddNodeFromFunctionByClass` (generic CallFunction-variant adder), `AddNodeExecutionSequence`, `AddNodeMakeArray`.
+- Dispatch table extended with: `K2Node_CallArrayFunction`, `K2Node_CallMaterialParameterCollectionFunction`, `K2Node_CommutativeAssociativeBinaryOperator`, `K2Node_CallParentFunction`, `K2Node_Message`, `K2Node_ExecutionSequence`, `K2Node_MakeArray`.
+- Frequency baseline (461 BPs scanned in a production project): top remaining unsupported classes are `K2Node_SetFieldsInStruct`, `K2Node_GetJsonField` / `SetJsonField`, `K2Node_AssignmentStatement`, `K2Node_Select`, `K2Node_EnumLiteral` / `EnumEquality`, `K2Node_CreateDelegate`, `K2Node_VariableSetRef`, `K2Node_TemporaryVariable`, `K2Node_EnhancedInputAction` (all soft-skip + warn).
+
+**P2-C — GUID-based node identity fallback:**
+- diff_ir pre-pass: when base and after share a `NodeGuid` under different node ids, the after id is rewritten to match base before computing changes. Logically-equivalent BPs (e.g. originals vs `EditorAssetLibrary.duplicate_asset` copies) round-trip with zero patches.
+
+**P2-B — schema bump features:**
+- **P2-B.1 META_SCHEMAS validator** — new module `lib/meta_schemas.py`. Per-K2Node-class required-key + value-shape rules. apply_patches calls `validate_meta()` before each `add_node` / `set_node_meta` dispatch, raising `UnsupportedOp` (caught by the soft-skip path) on schema violations. Catches typos like `meta={"variabel": "X"}` cleanly instead of relying on cpp-side silent failures.
+- **P2-B.2 pin metadata depth** — IR pins carry `advanced` / `hidden` / `orphaned` / `friendly_name` (emitted only when non-default). New op `set_pin_meta` (with `pin_meta_clash` conflict). New cpp UFUNCTION `SetPinMeta` (sentinel-arg API: -1 = leave-alone, 0/1 = explicit set; FriendlyName="" = no-op).
+
 **P2-A — class settings + variable rebind cascade:**
 - IR bumped to **v5**. New top-level `class_settings` block: `{parent_class, interfaces[]}`. Auto-upgrade for v4 inputs via `lib.extract_ir.upgrade_ir_v4_to_v5`.
 - New patch ops: `set_parent_class`, `add_interface`, `remove_interface`, `set_node_meta` (currently variable rebind for `K2Node_VariableGet/Set`).

@@ -542,4 +542,42 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static bool SetVariableNodeReference(UBlueprint* Blueprint, FString GraphName, FString NodeName, FName NewVarName);
+
+	/**
+	 * P2-Z — rewrite a K2Node_CallFunction (or any subclass) to point at a
+	 * different UFunction. Drives the set_node_meta op when meta.function changes
+	 * on a same-ID node across base→theirs.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool SetCallFunctionReference(UBlueprint* Blueprint, FString GraphName, FString NodeName,
+	                                     FString FunctionClassPath, FName FunctionName);
+
+	/**
+	 * P2-B.2 — pin metadata depth. Set advanced/hidden/orphaned flags or the
+	 * friendly name on a specific pin. Each parameter except (Blueprint, GraphName,
+	 * NodeName, PinName) is optional in semantics: pass the empty FString /
+	 * default int -1 to mean "do not change". Returns false if the node or pin
+	 * cannot be located.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool SetPinMeta(UBlueprint* Blueprint, FString GraphName, FString NodeName, FName PinName,
+	                       int32 AdvancedFlag, int32 HiddenFlag, int32 OrphanedFlag, FString FriendlyName);
+
+	/**
+	 * P2-D — generic CallFunction-variant adder. K2NodeClassPath identifies the
+	 * specific subclass (e.g. "/Script/BlueprintGraph.K2Node_CallArrayFunction");
+	 * the function is bound the same way as AddNodeCallFunction.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeFromFunctionByClass(UBlueprint* Blueprint, FString GraphName,
+	                                          FString K2NodeClassPath, FString FunctionClassPath,
+	                                          FName FunctionName, int32 PosX, int32 PosY);
+
+	/** P2-D — execution sequence node (multiple `then` outputs). No meta. */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeExecutionSequence(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY);
+
+	/** P2-D — make-array node. element_type meta = pin category (string). */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeMakeArray(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY);
 };

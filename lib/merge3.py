@@ -78,6 +78,8 @@ def _key_for(p):
         return ("remove_interface", p["interface"])
     if op == "set_node_meta":
         return ("set_node_meta", g, p["id"])
+    if op == "set_pin_meta":
+        return ("set_pin_meta", g, p["id"], p["pin"])
     # Forgetting to add a new op here → silent merge bug. Fail loudly.
     raise KeyError(f"merge3._key_for: unknown patch op {op!r}")
 
@@ -117,6 +119,9 @@ def _patch_value(p):
     if op == "set_node_meta":
         import json
         return ("snm", p.get("class", ""), json.dumps(p.get("meta", {}), sort_keys=True))
+    if op == "set_pin_meta":
+        import json
+        return ("spm", json.dumps(p.get("fields", {}), sort_keys=True))
     return ()
 
 
@@ -302,6 +307,12 @@ def merge_patches(patches_o, patches_t):
             else:
                 conflicts.append({"reason": "node_meta_clash", "key": k, "ours": po, "theirs": pt})
             continue
+        if op == "set_pin_meta":
+            if _patch_value(po) == _patch_value(pt):
+                merged.append(po)
+            else:
+                conflicts.append({"reason": "pin_meta_clash", "key": k, "ours": po, "theirs": pt})
+            continue
         # connect / disconnect / remove_node / remove_variable / add_interface / remove_interface
         # — same key = same meaning. Dedup.
         merged.append(po)
@@ -323,7 +334,7 @@ def merge_patches(patches_o, patches_t):
     # from `merged`, otherwise apply will reference a node the other side removed.
     for p in patches_t:
         g = p.get("graph", "")
-        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta") and (g, p["id"]) in removed_o:
+        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta", "set_pin_meta") and (g, p["id"]) in removed_o:
             conflicts.append({
                 "reason": "remove_vs_modify (ours removed, theirs modified)",
                 "ours": {"op": "remove_node", "graph": g, "id": p["id"]},
@@ -341,7 +352,7 @@ def merge_patches(patches_o, patches_t):
                 conflicted_keys_t.add(_key_for(p))
     for p in patches_o:
         g = p.get("graph", "")
-        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta") and (g, p["id"]) in removed_t:
+        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta", "set_pin_meta") and (g, p["id"]) in removed_t:
             conflicts.append({
                 "reason": "remove_vs_modify (theirs removed, ours modified)",
                 "ours": p,
@@ -391,6 +402,7 @@ _APPLY_ORDER = {
     "set_default": 7,
     "set_default_object": 7,
     "set_default_text": 7,
+    "set_pin_meta": 7,        # P2-B.2 — bundle with set_default*
     "set_variable_default": 8,
     "set_widget_property": 9,
     "set_widget_slot_property": 9,
