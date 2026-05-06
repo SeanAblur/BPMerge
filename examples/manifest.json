@@ -1,0 +1,13 @@
+[
+  {
+    "base": "/Game/Content/Path/MyBlueprint",
+    "ours": "/Game/_BPMerge/_swap_b/MyBlueprint",
+    "theirs": "/Game/_BPMerge/_swap_c/MyBlueprint"
+  },
+  {
+    "base": "/Game/Content/Path/AnotherBP",
+    "ours": "/Game/_BPMerge/_swap_b/AnotherBP",
+    "theirs": "/Game/_BPMerge/_swap_c/AnotherBP",
+    "policy": "ours"
+  }
+]

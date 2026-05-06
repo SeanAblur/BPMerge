@@ -1,0 +1,34 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bp-merge"
+version = "0.1.0"
+description = "Deterministic 3-way merge for Unreal Engine 5.2 Blueprints"
+readme = "README.md"
+license = { file = "LICENSE" }
+authors = [{ name = "xkdlaldfjtnl" }]
+requires-python = ">=3.9"
+keywords = ["unreal-engine", "blueprint", "merge", "3-way-merge", "perforce", "ue5"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Software Development :: Version Control",
+]
+
+[project.urls]
+Repository = "https://github.com/xkdlaldfjtnl/bp-merge"
+
+[project.scripts]
+bp-merge = "bp_merge:main"
+bp-merge-files = "bp_merge_files:main"
+bp-merge-git = "bp_merge_git:main"
+
+[tool.setuptools]
+py-modules = ["bp_merge", "bp_merge_files", "bp_merge_git", "merge_in_editor"]
+
+[tool.setuptools.packages.find]
+include = ["lib*"]
