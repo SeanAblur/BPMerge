@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+**P2-A — class settings + variable rebind cascade:**
+- IR bumped to **v5**. New top-level `class_settings` block: `{parent_class, interfaces[]}`. Auto-upgrade for v4 inputs via `lib.extract_ir.upgrade_ir_v4_to_v5`.
+- New patch ops: `set_parent_class`, `add_interface`, `remove_interface`, `set_node_meta` (currently variable rebind for `K2Node_VariableGet/Set`).
+- New conflict rules: `parent_class_clash`, `node_meta_clash` (14 total).
+- New cpp UFUNCTIONs: `DumpClassSettings`, `SetBlueprintParentClass`, `AddBlueprintInterface`, `RemoveBlueprintInterface`, `SetVariableNodeReference`.
+- `RemoveVariableGeneric` now auto-rebinds `VariableGet/Set` nodes to a same-named inherited `UPROPERTY` (if any) before removing the local variable, preserving the nodes through cleanup that UE would otherwise perform.
+- Apply order extended: `add_variable → set_parent_class → add_interface → remove_interface → add_graph → add_widget → add_node → set_pos → set_default* → set_variable_default → widget_set → disconnect → set_node_meta → connect → remove_node → ... → remove_variable`.
+- Extends K2Node coverage to **25 classes** (`GetArrayItem`, `PromotableOperator`, `FormatText` added).
+- Real-world impact: 1316-node production WidgetBlueprint reparented from `/Script/UMG.UserWidget` to a cpp base class with 46 promoted variables — verify issues drop from **49 → 5** (remaining 5 are unrelated `set_default_object` self-pin and multi-link `from_idx` swap, tracked separately as P2-Z).
+
 ## v0.1.0 — 2026-05-06 (initial OSS release)
 
 First public release, extracted and sanitized from a production UE 5.2.1 setup.

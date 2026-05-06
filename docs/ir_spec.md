@@ -1,19 +1,21 @@
-# BP Graph IR — v4
+# BP Graph IR — v5
 
 > Serializes a Blueprint asset into deterministic JSON. The unit of diff / merge / apply.
-> v4 = multi-graph + variables + widgets + GUID-based rename detection.
+> v5 = multi-graph + variables + widgets + GUID-based rename detection + class settings (parent class + interfaces).
 
 ## Scope
 
 Supported:
 - All graph kinds: function / ubergraph / delegate signature / macro
-- Node classes (22): `K2Node_CallFunction` / `IfThenElse` / `CustomEvent` / `Event` /
+- Node classes (25): `K2Node_CallFunction` / `IfThenElse` / `CustomEvent` / `Event` /
   `VariableGet` / `VariableSet` / `DynamicCast` / `GetSubsystem` /
   `MacroInstance` / `Self` / `MakeStruct` / `BreakStruct` /
   `CallDelegate` / `AddDelegate` / `RemoveDelegate` / `AssignDelegate` / `ClearDelegate` /
-  `ComponentBoundEvent` / `SwitchEnum` / `SwitchString` / `SwitchInteger` / `Knot`
-- Variables: add / remove / set_default / **rename (VarGuid-based)**
+  `ComponentBoundEvent` / `SwitchEnum` / `SwitchString` / `SwitchInteger` / `Knot` /
+  `GetArrayItem` / `PromotableOperator` / `FormatText`
+- Variables: add / remove / set_default / **rename (VarGuid-based)** / **rebind to inherited** (P2-A)
 - UMG widgets: add / remove / property / slot property
+- Class settings (P2-A): parent class change, implemented interface add/remove
 - Pins: default value (string/text/object), connections (including determinism for multi-link fan-out)
 
 Not supported (backlog):
@@ -26,12 +28,19 @@ Not supported (backlog):
 
 ```
 {
-  "version": 4,
+  "version": 5,
+  "class_settings": {                              // P2-A
+    "parent_class": "/Script/UMG.UserWidget",      // engine class or "/Game/.../X.X_C" BP-generated class
+    "interfaces":   ["/Game/.../I.I_C", ...]
+  },
   "graphs": { <graph_name>: <Graph>, ... },
   "variables": { <var_name>: <Variable>, ... },
   "widgets": { <widget_name>: <Widget>, ... }   // WidgetBlueprint only
 }
 ```
+
+A v4 IR loaded from disk is auto-upgraded to v5 by inserting an empty
+`class_settings` block; see `lib.extract_ir.upgrade_ir_v4_to_v5`.
 
 `<graph_name>` is the UE graph display name (e.g., "EventGraph", "PrintHello").
 

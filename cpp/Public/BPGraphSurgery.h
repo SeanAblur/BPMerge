@@ -504,4 +504,42 @@ public:
 	 */
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static bool RemoveWidget(UWidgetBlueprint* WidgetBlueprint, FName WidgetName);
+
+	// =====================================================================
+	// Class settings (P2-A): parent class + implemented interfaces.
+	// IR v5 — class_settings top-level section.
+	// =====================================================================
+
+	/**
+	 * Dump the BP's parent class + implemented interfaces as a single-line JSON
+	 * snippet of the form:
+	 *   {"parent_class":"/Script/UMG.UserWidget","interfaces":["/Script/...","..."]}
+	 * extract_ir.py merges this under the IR root as `class_settings`.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString DumpClassSettings(UBlueprint* Blueprint);
+
+	/**
+	 * Reparent the BP to NewParentClassPath (engine-class or BP-generated-class path).
+	 * Returns true on success. The BP is recompiled; existing VariableGet/Set nodes
+	 * referencing local variables that move to inherited will keep their names but
+	 * may need explicit SetVariableNodeReference if the inherited name differs
+	 * (e.g. spaces stripped: "Aspect Ratio" → "AspectRatio").
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool SetBlueprintParentClass(UBlueprint* Blueprint, FString NewParentClassPath);
+
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool AddBlueprintInterface(UBlueprint* Blueprint, FString InterfaceClassPath);
+
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool RemoveBlueprintInterface(UBlueprint* Blueprint, FString InterfaceClassPath);
+
+	/**
+	 * Rewrite a K2Node_VariableGet/Set node's VariableReference to NewVarName.
+	 * The reference resolves against the current BP class (self + inherited).
+	 * Triggers ReconstructNode so the value pin renames itself accordingly.
+	 */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool SetVariableNodeReference(UBlueprint* Blueprint, FString GraphName, FString NodeName, FName NewVarName);
 };

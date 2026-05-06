@@ -40,6 +40,15 @@ def apply_patches(blueprint, patches):
                         if p["op"] == "add_variable" and p["name"] not in existing_vars)
     use_deferred = add_var_count >= 2
 
+    # P2-A: detect class-shape changes that require an end-of-sequence compile.
+    # SetBlueprintParentClass intentionally skips the immediate compile to avoid
+    # collapsing VariableGet/Set nodes mid-sequence; we recover compilation here.
+    has_class_shape_change = any(
+        p.get("op") in ("set_parent_class", "set_node_meta",
+                        "add_interface", "remove_interface")
+        for p in patches
+    )
+
     id_map = {}
     deferred_added = 0  # number of add_variable ops actually deferred (skips excluded)
     for i, p in enumerate(patches):
@@ -82,6 +91,11 @@ def apply_patches(blueprint, patches):
         # Compile + CDO sync only when deferred adds actually happened (avoid spurious compile).
         unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
         S.sync_variable_defaults_to_cdo(blueprint)
+    elif has_class_shape_change:
+        # set_parent_class / set_node_meta sequence completed — finalize the BP
+        # state in one compile so structural validations run against the
+        # consistent end state, not intermediate ones.
+        unreal.BlueprintEditorLibrary.compile_blueprint(blueprint)
 
     return id_map
 
@@ -141,6 +155,36 @@ def _apply_one(bp, p, id_map, use_deferred=False):
         if (graph, p["id"]) in id_map:
             del id_map[(graph, p["id"])]
         return
+
+    # ---- P2-A: class settings + node meta rebind ----
+    if op == "set_parent_class":
+        if not S.set_blueprint_parent_class(bp, str(p["parent_class"])):
+            raise UnsupportedOp(f"set_parent_class failed for {p['parent_class']!r}")
+        return
+
+    if op == "add_interface":
+        if not S.add_blueprint_interface(bp, str(p["interface"])):
+            raise UnsupportedOp(f"add_interface failed for {p['interface']!r}")
+        return
+
+    if op == "remove_interface":
+        if not S.remove_blueprint_interface(bp, str(p["interface"])):
+            raise UnsupportedOp(f"remove_interface failed for {p['interface']!r}")
+        return
+
+    if op == "set_node_meta":
+        # Currently only variable rebind (K2Node_VariableGet/Set) is supported.
+        cls = p.get("class", "")
+        meta = p.get("meta", {}) or {}
+        actual = _resolve(id_map, graph, p["id"])
+        if cls in ("K2Node_VariableGet", "K2Node_VariableSet") and "variable" in meta:
+            if not S.set_variable_node_reference(bp, graph, actual, unreal.Name(meta["variable"])):
+                raise UnsupportedOp(
+                    f"set_variable_node_reference returned false for "
+                    f"{cls} {actual} → {meta['variable']!r}"
+                )
+            return
+        raise UnsupportedOp(f"set_node_meta unsupported for class {cls!r} (meta={meta})")
 
     # Graph add/remove (function + delegate + macro).
     if op == "add_graph":

@@ -1,4 +1,40 @@
-"""IR v2 diff — per-graph patch op sequence."""
+"""IR v5 diff — per-graph patch op sequence."""
+
+
+# Node meta keys whose change is expressible as a `set_node_meta` patch.
+# The cpp side currently only supports rebind for K2Node_VariableGet/Set
+# (SetVariableNodeReference). Other classes' meta drift is left as silent
+# (the apply layer raises UnsupportedOp to be soft-skipped, which is fine —
+# we'd rather miss a non-critical meta update than corrupt the BP).
+_REBINDABLE_META_KEYS_BY_CLASS = {
+    "K2Node_VariableGet": ("variable",),
+    "K2Node_VariableSet": ("variable",),
+}
+
+
+def _diff_class_settings(base_cs, after_cs):
+    """class_settings → set_parent_class / add_interface / remove_interface ops.
+
+    Empty parent_class on either side is treated as 'no change' rather than a
+    forced reset (some legacy IR JSON drops the field).
+    """
+    patches = []
+    bp_parent = (base_cs or {}).get("parent_class", "")
+    ap_parent = (after_cs or {}).get("parent_class", "")
+    if bp_parent and ap_parent and bp_parent != ap_parent:
+        patches.append({"op": "set_parent_class", "parent_class": ap_parent})
+    elif not bp_parent and ap_parent:
+        # base has no parent_class (legacy v4 read) — emit only if after is set.
+        patches.append({"op": "set_parent_class", "parent_class": ap_parent})
+
+    base_ifaces = set((base_cs or {}).get("interfaces", []))
+    after_ifaces = set((after_cs or {}).get("interfaces", []))
+    for added in sorted(after_ifaces - base_ifaces):
+        patches.append({"op": "add_interface", "interface": added})
+    for removed in sorted(base_ifaces - after_ifaces):
+        patches.append({"op": "remove_interface", "interface": removed})
+
+    return patches
 
 
 def _diff_one_graph(graph_name, base_g, after_g):
@@ -14,6 +50,7 @@ def _diff_one_graph(graph_name, base_g, after_g):
     add_patches = []
     pos_patches = []
     default_patches = []
+    meta_patches = []
 
     for nid in sorted(added):
         n = after_nodes[nid]
@@ -44,6 +81,21 @@ def _diff_one_graph(graph_name, base_g, after_g):
         an = after_nodes[nid]
         if list(bn["pos"]) != list(an["pos"]):
             pos_patches.append({"op": "set_pos", "graph": graph_name, "id": nid, "pos": list(an["pos"])})
+        # Node meta change (variable rebind, etc.) — only emit for keys the apply
+        # layer can actually act on. Others are silent for now.
+        if bn.get("class") == an.get("class"):
+            cls = an["class"]
+            rebindable = _REBINDABLE_META_KEYS_BY_CLASS.get(cls, ())
+            if rebindable:
+                bm = bn.get("meta", {}) or {}
+                am = an.get("meta", {}) or {}
+                changed = {k: am[k] for k in rebindable
+                           if k in am and bm.get(k) != am[k]}
+                if changed:
+                    meta_patches.append({
+                        "op": "set_node_meta", "graph": graph_name,
+                        "id": nid, "class": cls, "meta": changed,
+                    })
         for pname, ap in sorted(an["pins"].items()):
             bpin = bn["pins"].get(pname)
             if not bpin:
@@ -93,6 +145,7 @@ def _diff_one_graph(graph_name, base_g, after_g):
 
     return (
         add_patches + pos_patches + default_patches
+        + meta_patches
         + connect_patches + disconnect_patches + remove_patches
     )
 
@@ -245,13 +298,18 @@ def _diff_widgets(base_widgets, after_widgets):
 
 
 def diff_ir(base_ir, after_ir):
-    """Compare two v3 IRs → patch list (graph add/remove + nodes/links + variables)."""
+    """Compare two v5 IRs → patch list (class_settings + graphs + nodes/links + variables)."""
     base_graphs = base_ir.get("graphs", {})
     after_graphs = after_ir.get("graphs", {})
+
+    class_patches = _diff_class_settings(
+        base_ir.get("class_settings", {}), after_ir.get("class_settings", {})
+    )
 
     add_graphs_patches = []
     remove_graphs_patches = []
     add_all, pos_all, default_all, conn_all, disc_all, rem_all = [], [], [], [], [], []
+    meta_all = []
 
     for gname in sorted(set(base_graphs) | set(after_graphs)):
         in_base = gname in base_graphs
@@ -276,6 +334,7 @@ def diff_ir(base_ir, after_ir):
                 elif op in ("set_default", "set_default_object", "set_default_text"):
                     default_all.append(p)
                 elif op == "connect": conn_all.append(p)
+                elif op == "set_node_meta": meta_all.append(p)
             continue
 
         if in_base and not in_after:
@@ -296,6 +355,7 @@ def diff_ir(base_ir, after_ir):
             elif op == "connect": conn_all.append(p)
             elif op == "disconnect": disc_all.append(p)
             elif op == "remove_node": rem_all.append(p)
+            elif op == "set_node_meta": meta_all.append(p)
 
     var_adds, var_sets, var_removes = _diff_variables(
         base_ir.get("variables", {}), after_ir.get("variables", {})
@@ -304,29 +364,41 @@ def diff_ir(base_ir, after_ir):
         base_ir.get("widgets", {}), after_ir.get("widgets", {})
     )
 
-    # Apply order:
-    # 1. add_variable
-    # 2. add_graph (function/macro new graphs — Entry/Result auto-created)
-    # 3. add_node (each graph's added nodes)
-    # 4. set_pos / set_default
-    # 5. set_variable_default
-    # 6. connect / disconnect
-    # 7. remove_node
-    # 8. remove_graph (graph itself removed — last)
-    # 9. remove_variable
+    # Apply order (P2-A):
+    # 1.  add_variable                — new variables in place before any reference rewrites
+    # 2.  set_parent_class            — reparent FIRST so inherited variables become resolvable
+    # 3.  add_interface / remove_interface
+    # 4.  add_graph                   — function/macro new graphs (Entry/Result auto-created)
+    # 5.  add_widget                  — widget tree before properties
+    # 6.  add_node                    — new K2Nodes in existing or new graphs
+    # 7.  set_pos / set_default*
+    # 8.  set_variable_default / widget_set
+    # 9.  disconnect                  — clear old connections (referencing old pin names)
+    # 10. set_node_meta               — variable rebind / pin rename. ReconstructNode drops
+    #                                   any links the apply layer didn't disconnect explicitly,
+    #                                   so order: disconnect → set_node_meta → connect.
+    # 11. connect                     — re-link using the new pin names
+    # 12. remove_node
+    # 13. widget_removes
+    # 14. remove_graph
+    # 15. remove_variable             — LAST. By now, variable nodes referencing the about-to-be-
+    #                                   removed local var have already been rebound to the inherited
+    #                                   variable, so removing the local var is harmless.
     return (
         var_adds
+        + class_patches            # set_parent_class / interface ops
         + add_graphs_patches
-        + widget_adds       # widget add — before set_widget_property
+        + widget_adds
         + add_all
         + pos_all
         + default_all
         + var_sets
         + widget_sets
-        + conn_all
-        + disc_all
+        + disc_all                 # disconnect FIRST
+        + meta_all                 # then rebind nodes
+        + conn_all                 # then connect with new pin names
         + rem_all
-        + widget_removes    # widget remove — after set_widget_property
+        + widget_removes
         + remove_graphs_patches
         + var_removes
     )

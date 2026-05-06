@@ -1022,6 +1022,56 @@ bool UBPGraphSurgery::RemoveVariableGeneric(UBlueprint* Blueprint, FName VarName
 			*VarName.ToString(), *Blueprint->GetName());
 		return false;
 	}
+
+	// P2-A: before removing the local variable, rebind any VariableGet/Set node
+	// pointing at the SAME-NAMED inherited variable on a parent class. UE's
+	// RemoveMemberVariable does not preserve such nodes — they would otherwise
+	// be cleaned up at the next compile, even when an inherited variable of the
+	// same name exists upstream.
+	UClass* InheritedOwner = nullptr;
+	{
+		UClass* Cls = Blueprint->ParentClass;
+		while (Cls)
+		{
+			if (FindFProperty<FProperty>(Cls, VarName)) { InheritedOwner = Cls; break; }
+			Cls = Cls->GetSuperClass();
+		}
+	}
+	if (InheritedOwner)
+	{
+		TArray<UEdGraph*> AllGraphs;
+		Blueprint->GetAllGraphs(AllGraphs);
+		int32 Rebound = 0;
+		for (UEdGraph* G : AllGraphs)
+		{
+			if (!G) continue;
+			for (UEdGraphNode* N : G->Nodes)
+			{
+				if (UK2Node_VariableGet* VG = Cast<UK2Node_VariableGet>(N))
+				{
+					if (VG->VariableReference.GetMemberName() == VarName)
+					{
+						VG->VariableReference.SetExternalMember(VarName, InheritedOwner);
+						++Rebound;
+					}
+				}
+				else if (UK2Node_VariableSet* VS = Cast<UK2Node_VariableSet>(N))
+				{
+					if (VS->VariableReference.GetMemberName() == VarName)
+					{
+						VS->VariableReference.SetExternalMember(VarName, InheritedOwner);
+						++Rebound;
+					}
+				}
+			}
+		}
+		if (Rebound > 0)
+		{
+			UE_LOG(LogTemp, Log, TEXT("RemoveVariableGeneric: rebound %d nodes to inherited '%s' on %s"),
+				Rebound, *VarName.ToString(), *InheritedOwner->GetPathName());
+		}
+	}
+
 	FBlueprintEditorUtils::RemoveMemberVariable(Blueprint, VarName);
 	return true;
 }
@@ -2041,3 +2091,167 @@ FString UBPGraphSurgery::DumpAllAsJson(UBlueprint* Blueprint)
 // =========================================================================
 // /Primitive helpers
 // =========================================================================
+
+
+// =========================================================================
+// Class settings (P2-A) -- parent class + implemented interfaces.
+// =========================================================================
+
+namespace
+{
+	UClass* ResolveClassFromPath(const FString& Path)
+	{
+		if (Path.IsEmpty()) return nullptr;
+		// Engine/cpp class: "/Script/Module.ClassName"
+		// BP-generated class: "/Game/.../X.X_C"
+		UClass* Cls = LoadObject<UClass>(nullptr, *Path);
+		if (Cls) return Cls;
+		// Fallback: FindObject (asset already loaded)
+		return FindObject<UClass>(nullptr, *Path);
+	}
+}
+
+FString UBPGraphSurgery::DumpClassSettings(UBlueprint* Blueprint)
+{
+	TSharedPtr<FJsonObject> Root = MakeShared<FJsonObject>();
+	if (!Blueprint)
+	{
+		FString Out; TSharedRef<TJsonWriter<TCHAR>> W = TJsonWriterFactory<TCHAR>::Create(&Out);
+		FJsonSerializer::Serialize(Root.ToSharedRef(), W);
+		return Out;
+	}
+
+	const UClass* PC = Blueprint->ParentClass;
+	Root->SetStringField(TEXT("parent_class"), PC ? PC->GetPathName() : FString());
+
+	TArray<TSharedPtr<FJsonValue>> Ifaces;
+	for (const FBPInterfaceDescription& Desc : Blueprint->ImplementedInterfaces)
+	{
+		if (Desc.Interface)
+		{
+			Ifaces.Add(MakeShared<FJsonValueString>(Desc.Interface->GetPathName()));
+		}
+	}
+	Root->SetArrayField(TEXT("interfaces"), Ifaces);
+
+	FString Out;
+	TSharedRef<TJsonWriter<TCHAR>> Writer = TJsonWriterFactory<TCHAR>::Create(&Out);
+	FJsonSerializer::Serialize(Root.ToSharedRef(), Writer);
+	return Out;
+}
+
+bool UBPGraphSurgery::SetBlueprintParentClass(UBlueprint* Blueprint, FString NewParentClassPath)
+{
+	if (!Blueprint) return false;
+	UClass* NewParent = ResolveClassFromPath(NewParentClassPath);
+	if (!NewParent)
+	{
+		UE_LOG(LogTemp, Warning, TEXT("SetBlueprintParentClass: could not resolve class %s"), *NewParentClassPath);
+		return false;
+	}
+	if (Blueprint->ParentClass == NewParent) return true; // idempotent
+
+	Blueprint->Modify();
+	Blueprint->ParentClass = NewParent;
+	// Compile is necessary so the new parent's UClass (and its UPROPERTY chain)
+	// becomes reachable through Blueprint->GeneratedClass. Without it, downstream
+	// SetExternalMember(... ParentClass) attaches to a class the recompiled BP
+	// won't accept. Subsequent set_node_meta + remove_variable patches restore
+	// the individual nodes/variables to a consistent state.
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	FKismetEditorUtilities::CompileBlueprint(Blueprint);
+	return true;
+}
+
+bool UBPGraphSurgery::AddBlueprintInterface(UBlueprint* Blueprint, FString InterfaceClassPath)
+{
+	if (!Blueprint) return false;
+	UClass* IfaceCls = ResolveClassFromPath(InterfaceClassPath);
+	if (!IfaceCls) return false;
+	// Idempotent.
+	for (const FBPInterfaceDescription& D : Blueprint->ImplementedInterfaces)
+	{
+		if (D.Interface == IfaceCls) return true;
+	}
+	return FBlueprintEditorUtils::ImplementNewInterface(Blueprint, FTopLevelAssetPath(IfaceCls));
+}
+
+bool UBPGraphSurgery::RemoveBlueprintInterface(UBlueprint* Blueprint, FString InterfaceClassPath)
+{
+	if (!Blueprint) return false;
+	UClass* IfaceCls = ResolveClassFromPath(InterfaceClassPath);
+	if (!IfaceCls) return false;
+	FBlueprintEditorUtils::RemoveInterface(Blueprint, FTopLevelAssetPath(IfaceCls), /*bPreserveFunctions*/false);
+	return true;
+}
+
+bool UBPGraphSurgery::SetVariableNodeReference(UBlueprint* Blueprint, FString GraphName, FString NodeName, FName NewVarName)
+{
+	if (!Blueprint) return false;
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return false;
+	UEdGraphNode* Node = nullptr;
+	for (UEdGraphNode* N : Graph->Nodes)
+	{
+		if (N && N->GetName() == NodeName) { Node = N; break; }
+	}
+	if (!Node) return false;
+
+	// Resolve against the BP's current class hierarchy (self + inherited).
+	UClass* SelfClass = Blueprint->GeneratedClass ? Blueprint->GeneratedClass : Blueprint->ParentClass;
+
+	// Resolve target class chain. We try (a) self-member first only if the BP-local
+	// variable with NewVarName actually exists; otherwise SetExternalMember on the
+	// first ancestor class that declares a property with that name.
+	auto FindOwningAncestor = [&](FName VarName) -> UClass*
+	{
+		UClass* Cls = Blueprint->ParentClass;
+		while (Cls)
+		{
+			if (FindFProperty<FProperty>(Cls, VarName)) return Cls;
+			Cls = Cls->GetSuperClass();
+		}
+		return nullptr;
+	};
+	const bool bSelfHasVar = Blueprint->NewVariables.ContainsByPredicate(
+		[&](const FBPVariableDescription& V) { return V.VarName == NewVarName; });
+	UClass* OwningAncestor = bSelfHasVar ? nullptr : FindOwningAncestor(NewVarName);
+
+	auto Apply = [&](FMemberReference& Ref)
+	{
+		if (bSelfHasVar)
+		{
+			Ref.SetSelfMember(NewVarName);
+		}
+		else if (OwningAncestor)
+		{
+			Ref.SetExternalMember(NewVarName, OwningAncestor);
+		}
+		else
+		{
+			// Last-resort: self with the new name. Will be invalid until BP gets the var,
+			// but at least the dump reflects the intent.
+			Ref.SetSelfMember(NewVarName);
+		}
+	};
+
+	if (UK2Node_VariableGet* VG = Cast<UK2Node_VariableGet>(Node))
+	{
+		Apply(VG->VariableReference);
+		// ReconstructNode renames the value pin to match the new VariableReference.
+		// Without this, downstream connect patches (which use the new pin name)
+		// fail to find the pin even though the reference itself is valid.
+		VG->ReconstructNode();
+	}
+	else if (UK2Node_VariableSet* VS = Cast<UK2Node_VariableSet>(Node))
+	{
+		Apply(VS->VariableReference);
+		VS->ReconstructNode();
+	}
+	else
+	{
+		return false; // not a variable node
+	}
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return true;
+}

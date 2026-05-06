@@ -14,12 +14,29 @@ from tests.unit import _bootstrap  # noqa: F401
 from lib.extract_ir import extract_ir, ir_to_json
 
 
-def _mock_cpp(json_str):
-    """Patch unreal.BPGraphSurgery.dump_all_as_json to return the given JSON."""
-    return patch(
-        "lib.extract_ir.unreal.BPGraphSurgery.dump_all_as_json",
-        return_value=json_str,
-    )
+def _mock_cpp(json_str, class_settings_json=""):
+    """Patch unreal.BPGraphSurgery.{dump_all_as_json, dump_class_settings}.
+
+    class_settings_json defaults to "" so extract_ir falls back to the empty
+    {"parent_class":"", "interfaces":[]} stub — matching legacy v4 fixtures
+    that don't carry the class_settings section.
+    """
+    from contextlib import ExitStack
+    class _MultiPatch:
+        def __enter__(self_):
+            self_._stack = ExitStack().__enter__()
+            self_._stack.enter_context(patch(
+                "lib.extract_ir.unreal.BPGraphSurgery.dump_all_as_json",
+                return_value=json_str,
+            ))
+            self_._stack.enter_context(patch(
+                "lib.extract_ir.unreal.BPGraphSurgery.dump_class_settings",
+                return_value=class_settings_json,
+            ))
+            return self_
+        def __exit__(self_, *exc):
+            return self_._stack.__exit__(*exc)
+    return _MultiPatch()
 
 
 class _FakeBP:
@@ -31,7 +48,11 @@ class TestExtractIRJsonPassthrough(unittest.TestCase):
     def test_empty_input_returns_empty_ir(self):
         with _mock_cpp(""):
             ir = extract_ir(_FakeBP())
-        self.assertEqual(ir, {"version": 4, "graphs": {}, "variables": {}, "widgets": {}})
+        self.assertEqual(ir, {
+            "version": 5,
+            "class_settings": {"parent_class": "", "interfaces": []},
+            "graphs": {}, "variables": {}, "widgets": {},
+        })
 
     def test_minimal_graph_passes_through(self):
         cpp_out = json.dumps({
@@ -60,7 +81,9 @@ class TestExtractIRJsonPassthrough(unittest.TestCase):
         with _mock_cpp(cpp_out):
             ir = extract_ir(_FakeBP())
 
-        self.assertEqual(ir["version"], 4)
+        self.assertEqual(ir["version"], 5)
+        # class_settings auto-inserted with empty defaults when cpp dump_class_settings is absent.
+        self.assertEqual(ir.get("class_settings"), {"parent_class": "", "interfaces": []})
         node = ir["graphs"]["EventGraph"]["nodes"]["K2Node_Knot_0"]
         self.assertEqual(node["class"], "K2Node_Knot")
         self.assertEqual(node["pos"], [100, 200])

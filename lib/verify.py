@@ -273,6 +273,37 @@ def verify_patches_reflected(result_ir, patches, id_map):
                 issues.append(f"#{i} set_widget_slot_property {p['widget']}.{p['property']}: {actual!r} != {p['value']!r}")
             continue
 
+        # P2-A: class settings + node meta rebind.
+        if op == "set_parent_class":
+            cs = result_ir.get("class_settings", {}) or {}
+            if cs.get("parent_class", "") != p["parent_class"]:
+                issues.append(f"#{i} set_parent_class: {cs.get('parent_class')!r} != {p['parent_class']!r}")
+            continue
+
+        if op == "add_interface":
+            if p["interface"] not in (result_ir.get("class_settings", {}) or {}).get("interfaces", []):
+                issues.append(f"#{i} add_interface: {p['interface']!r} not in class_settings.interfaces")
+            continue
+
+        if op == "remove_interface":
+            if p["interface"] in (result_ir.get("class_settings", {}) or {}).get("interfaces", []):
+                issues.append(f"#{i} remove_interface: {p['interface']!r} still in class_settings.interfaces")
+            continue
+
+        if op == "set_node_meta":
+            actual = _resolve(graph, p["id"])
+            n = _node(graph, actual)
+            if not n:
+                issues.append(f"#{i} set_node_meta: node {actual!r} missing in {graph}")
+                continue
+            for k, v in (p.get("meta", {}) or {}).items():
+                if n.get("meta", {}).get(k) != v:
+                    issues.append(
+                        f"#{i} set_node_meta {actual}.meta[{k}]: "
+                        f"{n.get('meta', {}).get(k)!r} != {v!r}"
+                    )
+            continue
+
         # Unknown op.
         issues.append(f"#{i} unknown patch op: {op!r}")
 

@@ -9,6 +9,7 @@ venv/
 
 # bp-merge runtime artifacts
 _temp_merge/
+_spike/
 results/
 probes/
 *.log

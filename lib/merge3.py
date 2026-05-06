@@ -69,6 +69,15 @@ def _key_for(p):
         return ("set_widget_property", p["widget"], p["property"])
     if op == "set_widget_slot_property":
         return ("set_widget_slot_property", p["widget"], p["property"])
+    # P2-A class settings.
+    if op == "set_parent_class":
+        return ("set_parent_class",)  # singleton — at most one per side
+    if op == "add_interface":
+        return ("add_interface", p["interface"])
+    if op == "remove_interface":
+        return ("remove_interface", p["interface"])
+    if op == "set_node_meta":
+        return ("set_node_meta", g, p["id"])
     # Forgetting to add a new op here → silent merge bug. Fail loudly.
     raise KeyError(f"merge3._key_for: unknown patch op {op!r}")
 
@@ -99,6 +108,15 @@ def _patch_value(p):
         return ("aw", p["class"], p.get("parent", ""))
     if op in ("set_widget_property", "set_widget_slot_property"):
         return ("swp", str(p["value"]))
+    # P2-A class settings.
+    if op == "set_parent_class":
+        return ("spc", p["parent_class"])
+    if op in ("add_interface", "remove_interface"):
+        # interface key already in identity tuple; equivalence is trivially true.
+        return ("if",)
+    if op == "set_node_meta":
+        import json
+        return ("snm", p.get("class", ""), json.dumps(p.get("meta", {}), sort_keys=True))
     return ()
 
 
@@ -271,7 +289,21 @@ def merge_patches(patches_o, patches_t):
             else:
                 conflicts.append({"reason": "widget_prop_clash", "key": k, "ours": po, "theirs": pt})
             continue
-        # connect / disconnect / remove_node / remove_variable — same key = same meaning. Dedup.
+        # P2-A class settings.
+        if op == "set_parent_class":
+            if _patch_value(po) == _patch_value(pt):
+                merged.append(po)
+            else:
+                conflicts.append({"reason": "parent_class_clash", "key": k, "ours": po, "theirs": pt})
+            continue
+        if op == "set_node_meta":
+            if _patch_value(po) == _patch_value(pt):
+                merged.append(po)
+            else:
+                conflicts.append({"reason": "node_meta_clash", "key": k, "ours": po, "theirs": pt})
+            continue
+        # connect / disconnect / remove_node / remove_variable / add_interface / remove_interface
+        # — same key = same meaning. Dedup.
         merged.append(po)
 
     # 2. ours-only / theirs-only — include as-is (conflict checks happen separately).
@@ -291,7 +323,7 @@ def merge_patches(patches_o, patches_t):
     # from `merged`, otherwise apply will reference a node the other side removed.
     for p in patches_t:
         g = p.get("graph", "")
-        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text") and (g, p["id"]) in removed_o:
+        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta") and (g, p["id"]) in removed_o:
             conflicts.append({
                 "reason": "remove_vs_modify (ours removed, theirs modified)",
                 "ours": {"op": "remove_node", "graph": g, "id": p["id"]},
@@ -309,7 +341,7 @@ def merge_patches(patches_o, patches_t):
                 conflicted_keys_t.add(_key_for(p))
     for p in patches_o:
         g = p.get("graph", "")
-        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text") and (g, p["id"]) in removed_t:
+        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta") and (g, p["id"]) in removed_t:
             conflicts.append({
                 "reason": "remove_vs_modify (theirs removed, ours modified)",
                 "ours": p,
@@ -338,25 +370,37 @@ def merge_patches(patches_o, patches_t):
 
 # Apply-order ranks. Lower rank applies first. Patches at the same rank tie-break
 # by `_key_for` to keep ordering deterministic.
+#
+# P2-A insertions:
+#   - set_parent_class / interface ops run RIGHT AFTER add_variable so that
+#     downstream ops resolve against the new class hierarchy.
+#   - disconnect → set_node_meta → connect (variable rebind drops old links via
+#     ReconstructNode; the new pin names only exist after rebind).
+#   - remove_variable stays last so VariableGet/Set nodes keep a valid reference
+#     until cpp's RemoveVariableGeneric auto-rebinds them to the inherited var.
 _APPLY_ORDER = {
     "rename_variable": 0,  # rename first so later set_variable_default etc. uses the new name
     "add_variable": 0,
-    "add_graph": 1,
-    "add_widget": 2,
-    "add_node": 3,
-    "set_pos": 4,
-    "set_default": 5,
-    "set_default_object": 5,
-    "set_default_text": 5,
-    "set_variable_default": 6,
-    "set_widget_property": 7,
-    "set_widget_slot_property": 7,
-    "connect": 8,
-    "disconnect": 9,
-    "remove_node": 10,
-    "remove_widget": 11,
-    "remove_graph": 12,
-    "remove_variable": 13,
+    "set_parent_class": 1,
+    "add_interface": 2,
+    "remove_interface": 2,
+    "add_graph": 3,
+    "add_widget": 4,
+    "add_node": 5,
+    "set_pos": 6,
+    "set_default": 7,
+    "set_default_object": 7,
+    "set_default_text": 7,
+    "set_variable_default": 8,
+    "set_widget_property": 9,
+    "set_widget_slot_property": 9,
+    "disconnect": 10,         # before set_node_meta — clear old pin links
+    "set_node_meta": 11,      # variable rebind / pin rename
+    "connect": 12,            # after set_node_meta — links use new pin names
+    "remove_node": 13,
+    "remove_widget": 14,
+    "remove_graph": 15,
+    "remove_variable": 16,
 }
 
 
