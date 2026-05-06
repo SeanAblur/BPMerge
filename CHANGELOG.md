@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+**(b) Self-path normalization — staging-path independence (mass-scan validated 484 WidgetBlueprints):**
+- 5 random WidgetBlueprints + LY_RenderModal in self-merge (base = ours = theirs binary identical) initially produced 22 patches + 22 conflicts on the larger 600KB samples — IR was non-deterministic across staging directories.
+- Root cause: 4 IR fields embed the BP's own staging path:
+  - `K2Node_CallFunction.meta.function` — BP-internal calls owner = BP's `SKEL_*_C` class.
+  - `K2Node_DynamicCast.meta.target_class` — when casting to the BP's own type.
+  - pin `default_object` — when default points at BP's GeneratedClass / CDO.
+  - variable `subobject` — when the variable's `PinSubCategoryObject` is BP's GeneratedClass / CDO.
+- Fix: cpp `GetNodeMetaPairs` + `DumpAllAsJson` (variables + pins) emit `"Self"` instead of the staging path when the referenced object is the BP itself. Mirror sentinel resolution on the apply side: `AddNodeCallFunction` / `AddNodeDynamicCast` / `SetCallFunctionReference` / `SetPinDefaultObject` / `AddNodeFromFunctionByClass` / `ResolvePinType` accept `"Self"` and dereference to `Blueprint->GeneratedClass`.
+- Validation: 484 WidgetBlueprints in user environment — IR scan for staging-path leakage drops from 2 hits → **0 hits**. Self-merge of 5 sample BPs (incl. 600KB ones) → 0 patches, 0 conflicts.
+
+**(c) K2Node long-tail expansion: SetFieldsInStruct + Select (32 → 34 classes):**
+- New cpp UFUNCTIONs `AddNodeSetFieldsInStruct` (struct_path meta, ReconstructNode for default field pins), `AddNodeSelect`.
+- META_SCHEMAS + dispatch + GetNodeMetaPairs entries.
+- Test fixture moved Select from LONGTAIL → SUPPORTED.
+
 **P2-Z — same-id different-function rewrite + verify hardening:**
 - New cpp UFUNCTION `SetCallFunctionReference` — rewrites a `K2Node_CallFunction` (or subclass) to point at a different `UFunction`. Performs a *full* pin reset (BreakAllPinLinks → Pins.Empty → AllocateDefaultPins → ReconstructNode) so the new function's signature replaces the old without orphaned pins (which would otherwise survive `ReconstructNode`'s name-merge logic and break compile).
 - `set_node_meta` op now covers `K2Node_CallFunction` and its subclasses (CallArrayFunction, CallMaterialParameterCollectionFunction, CommutativeAssociativeBinaryOperator, CallParentFunction, Message). diff_ir generates the patch when meta.function changes between same-id nodes.

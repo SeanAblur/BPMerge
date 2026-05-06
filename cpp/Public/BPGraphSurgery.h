@@ -580,4 +580,12 @@ public:
 	/** P2-D — make-array node. element_type meta = pin category (string). */
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static FString AddNodeMakeArray(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY);
+
+	/** (c) — SetFieldsInStruct. struct_path meta required. */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeSetFieldsInStruct(UBlueprint* Blueprint, FString GraphName, FString StructPath, int32 PosX, int32 PosY);
+
+	/** (c) — Select. Variant pin types added/removed dynamically; no required meta. */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeSelect(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY);
 };

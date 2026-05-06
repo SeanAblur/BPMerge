@@ -439,6 +439,10 @@ _K2NODE_DISPATCH = {
     # P2-D — non-CallFunction common nodes.
     "K2Node_ExecutionSequence":    ("add_node_execution_sequence",    _no_meta),
     "K2Node_MakeArray":            ("add_node_make_array",            _no_meta),
+
+    # (c) — additional long-tail (P2-D extension).
+    "K2Node_SetFieldsInStruct":    ("add_node_set_fields_in_struct",  _str_from("struct_path")),
+    "K2Node_Select":               ("add_node_select",                _no_meta),
 }
 
 

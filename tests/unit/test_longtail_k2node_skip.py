@@ -45,7 +45,6 @@ LONGTAIL_CLASSES = [
     ("K2Node_FunctionResult", {}),
     ("K2Node_LocalVariable", {"variable": "TempLocal"}),
     # Misc
-    ("K2Node_Select", {}),
     ("K2Node_Literal", {"value": "42"}),
     ("K2Node_GetDataTableRow", {}),
     ("K2Node_EnumLiteral", {"enum_path": "/Script/Engine.ETouchType"}),
@@ -88,6 +87,8 @@ SUPPORTED_CLASSES = [
     ("K2Node_Message", {"function": "/Script/Ablur.X.Y"}),
     ("K2Node_ExecutionSequence", {}),
     ("K2Node_MakeArray", {}),
+    ("K2Node_SetFieldsInStruct", {"struct_path": "/Script/CoreUObject.Vector"}),
+    ("K2Node_Select", {}),
 ]
 
 

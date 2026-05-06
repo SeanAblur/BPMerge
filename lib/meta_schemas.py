@@ -84,6 +84,10 @@ META_SCHEMAS = {
     # P2-D — non-CallFunction common nodes.
     "K2Node_ExecutionSequence": {"required": []},
     "K2Node_MakeArray":         {"required": []},
+
+    # (c) extension — additional long-tail.
+    "K2Node_SetFieldsInStruct": {"required": ["struct_path"], "string": ["struct_path"]},
+    "K2Node_Select":            {"required": []},
 }
 
 

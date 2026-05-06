@@ -45,6 +45,8 @@ static FString DumpEscape(const FString& In)
 #include "K2Node_FormatText.h"
 #include "K2Node_ExecutionSequence.h"
 #include "K2Node_MakeArray.h"
+#include "K2Node_SetFieldsInStruct.h"
+#include "K2Node_Select.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -159,8 +161,12 @@ FString UBPGraphSurgery::AddNodeCallFunction(UBlueprint* Blueprint, FString Grap
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
 	if (!Graph) { UE_LOG(LogTemp, Error, TEXT("AddNodeCallFunction: no ubergraph")); return FString(); }
 
-	UClass* OwnerClass = FindObject<UClass>(nullptr, *ClassPath);
-	if (!OwnerClass) OwnerClass = LoadObject<UClass>(nullptr, *ClassPath);
+	// "Self" sentinel resolves to the BP's own GeneratedClass — pairs with the
+	// `Self.<func>` normalization applied in GetNodeMetaPairs.
+	UClass* OwnerClass = (ClassPath == TEXT("Self"))
+		? Blueprint->GeneratedClass
+		: FindObject<UClass>(nullptr, *ClassPath);
+	if (!OwnerClass && ClassPath != TEXT("Self")) OwnerClass = LoadObject<UClass>(nullptr, *ClassPath);
 	if (!OwnerClass) { UE_LOG(LogTemp, Error, TEXT("AddNodeCallFunction: class not found %s"), *ClassPath); return FString(); }
 
 	UFunction* Fn = OwnerClass->FindFunctionByName(FuncName);
@@ -279,8 +285,11 @@ FString UBPGraphSurgery::AddNodeDynamicCast(UBlueprint* Blueprint, FString Graph
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
 	if (!Graph) return FString();
 
-	UClass* Target = FindObject<UClass>(nullptr, *TargetClassPath);
-	if (!Target) Target = LoadObject<UClass>(nullptr, *TargetClassPath);
+	// "Self" sentinel resolves to the BP's own GeneratedClass.
+	UClass* Target = (TargetClassPath == TEXT("Self"))
+		? Blueprint->GeneratedClass
+		: FindObject<UClass>(nullptr, *TargetClassPath);
+	if (!Target && TargetClassPath != TEXT("Self")) Target = LoadObject<UClass>(nullptr, *TargetClassPath);
 	if (!Target)
 	{
 		UE_LOG(LogTemp, Error, TEXT("AddNodeDynamicCast: target class not found %s"), *TargetClassPath);
@@ -708,8 +717,12 @@ bool UBPGraphSurgery::SetPinDefaultObject(UBlueprint* Blueprint, FString GraphNa
 		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 		return true;
 	}
-	UObject* Obj = FindObject<UObject>(nullptr, *ObjectPath);
-	if (!Obj) Obj = LoadObject<UObject>(nullptr, *ObjectPath);
+	// "Self" sentinel — pairs with the dump-time normalization for staging-path
+	// independence. Resolves to the BP's own GeneratedClass.
+	UObject* Obj = (ObjectPath == TEXT("Self"))
+		? (UObject*)Blueprint->GeneratedClass
+		: FindObject<UObject>(nullptr, *ObjectPath);
+	if (!Obj && ObjectPath != TEXT("Self")) Obj = LoadObject<UObject>(nullptr, *ObjectPath);
 	if (!Obj) { UE_LOG(LogTemp, Error, TEXT("SetPinDefaultObject: object not found %s"), *ObjectPath); return false; }
 	Pin->DefaultObject = Obj;
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
@@ -781,7 +794,9 @@ namespace
 {
 	// TypeCategory string -> FEdGraphPinType (UE5.2 PC_*).
 	// Resolves SubObjectPath when required (object/class/struct). Returns false on failure (sub-out).
-	bool ResolvePinType(const FString& TypeCategory, const FString& SubObjectPath, FEdGraphPinType& OutType)
+	// `OwningBP` is used to resolve the "Self" sentinel for staging-path-independent IR.
+	bool ResolvePinType(const FString& TypeCategory, const FString& SubObjectPath, FEdGraphPinType& OutType,
+	                    UBlueprint* OwningBP = nullptr)
 	{
 		const FString Lc = TypeCategory.ToLower();
 		if (Lc == TEXT("bool"))
@@ -823,8 +838,10 @@ namespace
 			OutType.PinCategory = UEdGraphSchema_K2::PC_Object;
 			if (!SubObjectPath.IsEmpty())
 			{
-				UClass* C = FindObject<UClass>(nullptr, *SubObjectPath);
-				if (!C) C = LoadObject<UClass>(nullptr, *SubObjectPath);
+				UClass* C = (SubObjectPath == TEXT("Self") && OwningBP)
+					? OwningBP->GeneratedClass
+					: FindObject<UClass>(nullptr, *SubObjectPath);
+				if (!C && SubObjectPath != TEXT("Self")) C = LoadObject<UClass>(nullptr, *SubObjectPath);
 				if (!C) return false;
 				OutType.PinSubCategoryObject = C;
 			}
@@ -834,8 +851,10 @@ namespace
 			OutType.PinCategory = UEdGraphSchema_K2::PC_Class;
 			if (!SubObjectPath.IsEmpty())
 			{
-				UClass* C = FindObject<UClass>(nullptr, *SubObjectPath);
-				if (!C) C = LoadObject<UClass>(nullptr, *SubObjectPath);
+				UClass* C = (SubObjectPath == TEXT("Self") && OwningBP)
+					? OwningBP->GeneratedClass
+					: FindObject<UClass>(nullptr, *SubObjectPath);
+				if (!C && SubObjectPath != TEXT("Self")) C = LoadObject<UClass>(nullptr, *SubObjectPath);
 				if (!C) return false;
 				OutType.PinSubCategoryObject = C;
 			}
@@ -925,7 +944,7 @@ bool UBPGraphSurgery::AddVariableTyped(UBlueprint* Blueprint, FName VarName,
 	}
 
 	FEdGraphPinType PinType;
-	if (!ResolvePinType(TypeCategory, SubObjectPath, PinType))
+	if (!ResolvePinType(TypeCategory, SubObjectPath, PinType, Blueprint))
 	{
 		UE_LOG(LogTemp, Error, TEXT("AddVariableTyped: unsupported type '%s' (sub='%s')"),
 			*TypeCategory, *SubObjectPath);
@@ -968,7 +987,7 @@ bool UBPGraphSurgery::AddVariableTypedDeferred(UBlueprint* Blueprint, FName VarN
 		}
 	}
 	FEdGraphPinType PinType;
-	if (!ResolvePinType(TypeCategory, SubObjectPath, PinType))
+	if (!ResolvePinType(TypeCategory, SubObjectPath, PinType, Blueprint))
 	{
 		UE_LOG(LogTemp, Error, TEXT("AddVariableTypedDeferred: unsupported type '%s'"), *TypeCategory);
 		return false;
@@ -1757,8 +1776,23 @@ namespace
 			{
 				if (UClass* Owner = Fn->GetOuterUClass())
 				{
+					// BP-internal function: the owner is one of the BP's own
+					// generated/skeleton classes, whose path includes the BP's
+					// asset location. That makes the IR non-deterministic when
+					// the same BP is staged under different paths (e.g. _swap_a
+					// vs _swap_b during a merge). Normalize self-calls to "Self".
+					FString OwnerPath;
+					if (OwningBP && (Owner == OwningBP->GeneratedClass
+						|| Owner == OwningBP->SkeletonGeneratedClass))
+					{
+						OwnerPath = TEXT("Self");
+					}
+					else
+					{
+						OwnerPath = Owner->GetPathName();
+					}
 					Out.Emplace(TEXT("function"),
-						FString::Printf(TEXT("%s.%s"), *Owner->GetPathName(), *Fn->GetName()));
+						FString::Printf(TEXT("%s.%s"), *OwnerPath, *Fn->GetName()));
 				}
 			}
 		}
@@ -1788,8 +1822,19 @@ namespace
 		}
 		else if (UK2Node_DynamicCast* DC = Cast<UK2Node_DynamicCast>(N))
 		{
-			Out.Emplace(TEXT("target_class"),
-				DC->TargetType ? DC->TargetType->GetPathName() : FString());
+			FString TargetPath;
+			if (UClass* T = DC->TargetType)
+			{
+				if (OwningBP && (T == OwningBP->GeneratedClass || T == OwningBP->SkeletonGeneratedClass))
+				{
+					TargetPath = TEXT("Self");
+				}
+				else
+				{
+					TargetPath = T->GetPathName();
+				}
+			}
+			Out.Emplace(TEXT("target_class"), TargetPath);
 		}
 		else if (UK2Node_GetSubsystem* GS = Cast<UK2Node_GetSubsystem>(N))
 		{
@@ -1825,6 +1870,11 @@ namespace
 		{
 			Out.Emplace(TEXT("struct_path"),
 				MS->StructType ? MS->StructType->GetPathName() : FString());
+		}
+		else if (UK2Node_SetFieldsInStruct* SF = Cast<UK2Node_SetFieldsInStruct>(N))
+		{
+			Out.Emplace(TEXT("struct_path"),
+				SF->StructType ? SF->StructType->GetPathName() : FString());
 		}
 		else if (UK2Node_BreakStruct* BS = Cast<UK2Node_BreakStruct>(N))
 		{
@@ -1937,7 +1987,22 @@ FString UBPGraphSurgery::DumpAllAsJson(UBlueprint* Blueprint)
 				}
 				if (P->DefaultObject)
 				{
-					PinObj->SetStringField(TEXT("default_object"), P->DefaultObject->GetPathName());
+					// "Self" normalization for self-referencing default objects
+					// (BP class / SKEL class / CDO of either) — see GetNodeMetaPairs.
+					UObject* Def = P->DefaultObject;
+					FString DefaultObjStr;
+					if (Blueprint && (Def == Blueprint->GeneratedClass
+						|| Def == Blueprint->SkeletonGeneratedClass
+						|| (Blueprint->GeneratedClass && Def == Blueprint->GeneratedClass->GetDefaultObject())
+						|| (Blueprint->SkeletonGeneratedClass && Def == Blueprint->SkeletonGeneratedClass->GetDefaultObject())))
+					{
+						DefaultObjStr = TEXT("Self");
+					}
+					else
+					{
+						DefaultObjStr = Def->GetPathName();
+					}
+					PinObj->SetStringField(TEXT("default_object"), DefaultObjStr);
 				}
 				// P2-B.2 — pin metadata depth. Visual / behavioural attributes that
 				// are part of the pin schema but not its connection/value. Emitted
@@ -2016,7 +2081,20 @@ FString UBPGraphSurgery::DumpAllAsJson(UBlueprint* Blueprint)
 			FString SubObj;
 			if (UObject* SubObject = V->VarType.PinSubCategoryObject.Get())
 			{
-				SubObj = SubObject->GetPathName();
+				// "Self" normalization: if the variable's subobject points at the
+				// BP's own GeneratedClass (or its CDO), the path includes the BP's
+				// staging location, breaking determinism across merges. Collapse
+				// to "Self".
+				if (Blueprint && (SubObject == Blueprint->GeneratedClass
+					|| SubObject == Blueprint->SkeletonGeneratedClass
+					|| (Blueprint->GeneratedClass && SubObject == Blueprint->GeneratedClass->GetDefaultObject())))
+				{
+					SubObj = TEXT("Self");
+				}
+				else
+				{
+					SubObj = SubObject->GetPathName();
+				}
 			}
 			FString DefaultStr = ReadVarDefaultFromCDO(Blueprint, V->VarName);
 			if (DefaultStr.IsEmpty())
@@ -2299,8 +2377,10 @@ bool UBPGraphSurgery::SetCallFunctionReference(UBlueprint* Blueprint, FString Gr
 	if (!Node) return false;
 	UK2Node_CallFunction* CF = Cast<UK2Node_CallFunction>(Node);
 	if (!CF) return false;
-	UClass* FuncCls = FindObject<UClass>(nullptr, *FunctionClassPath);
-	if (!FuncCls) FuncCls = LoadObject<UClass>(nullptr, *FunctionClassPath);
+	UClass* FuncCls = (FunctionClassPath == TEXT("Self"))
+		? Blueprint->GeneratedClass
+		: FindObject<UClass>(nullptr, *FunctionClassPath);
+	if (!FuncCls && FunctionClassPath != TEXT("Self")) FuncCls = LoadObject<UClass>(nullptr, *FunctionClassPath);
 	if (!FuncCls) return false;
 	UFunction* Fn = FuncCls->FindFunctionByName(FunctionName);
 	if (!Fn) return false;
@@ -2354,9 +2434,15 @@ FString UBPGraphSurgery::AddNodeFromFunctionByClass(UBlueprint* Blueprint, FStri
 	UK2Node* Node = NewObject<UK2Node>(Graph, NodeCls);
 	if (UK2Node_CallFunction* CF = Cast<UK2Node_CallFunction>(Node))
 	{
-		UClass* FuncCls = !FunctionClassPath.IsEmpty()
-			? LoadClass<UObject>(nullptr, *FunctionClassPath)
-			: nullptr;
+		UClass* FuncCls = nullptr;
+		if (FunctionClassPath == TEXT("Self"))
+		{
+			FuncCls = Blueprint->GeneratedClass;
+		}
+		else if (!FunctionClassPath.IsEmpty())
+		{
+			FuncCls = LoadClass<UObject>(nullptr, *FunctionClassPath);
+		}
 		if (FuncCls && !FunctionName.IsNone())
 		{
 			CF->FunctionReference.SetExternalMember(FunctionName, FuncCls);
@@ -2383,6 +2469,31 @@ FString UBPGraphSurgery::AddNodeMakeArray(UBlueprint* Blueprint, FString GraphNa
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
 	if (!Graph) return FString();
 	UK2Node_MakeArray* Node = NewObject<UK2Node_MakeArray>(Graph);
+	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return Node->GetName();
+}
+
+FString UBPGraphSurgery::AddNodeSetFieldsInStruct(UBlueprint* Blueprint, FString GraphName, FString StructPath, int32 PosX, int32 PosY)
+{
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return FString();
+	UScriptStruct* S = FindObject<UScriptStruct>(nullptr, *StructPath);
+	if (!S) S = LoadObject<UScriptStruct>(nullptr, *StructPath);
+	if (!S) return FString();
+	UK2Node_SetFieldsInStruct* Node = NewObject<UK2Node_SetFieldsInStruct>(Graph);
+	Node->StructType = S;
+	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	Node->ReconstructNode();
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return Node->GetName();
+}
+
+FString UBPGraphSurgery::AddNodeSelect(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY)
+{
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return FString();
+	UK2Node_Select* Node = NewObject<UK2Node_Select>(Graph);
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 	return Node->GetName();
