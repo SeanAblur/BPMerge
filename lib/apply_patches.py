@@ -51,6 +51,29 @@ def apply_patches(blueprint, patches):
         for p in patches
     )
 
+    # Re-sort add_widget patches into parent→child order without disturbing other
+    # ops. merge3.sort_patches groups by rank then tie-breaks on name (alphabetical),
+    # which lands children before parents when the parent name sorts later. Walk
+    # the parent chain among the new widgets and reinsert them topologically.
+    add_widget_patches = [p for p in patches if p.get("op") == "add_widget"]
+    if len(add_widget_patches) > 1:
+        adds_by_name = {p["name"]: p for p in add_widget_patches}
+        sorted_adds, _seen = [], set()
+        def _visit(n):
+            if n in _seen: return
+            _seen.add(n)
+            p = adds_by_name.get(n)
+            if not p: return
+            parent = p.get("parent", "")
+            if parent in adds_by_name:
+                _visit(parent)
+            sorted_adds.append(p)
+        for p in add_widget_patches:
+            _visit(p["name"])
+        # Replace original add_widget positions with the sorted sequence.
+        sorted_iter = iter(sorted_adds)
+        patches = [next(sorted_iter) if p.get("op") == "add_widget" else p for p in patches]
+
     id_map = {}
     deferred_added = 0  # number of add_variable ops actually deferred (skips excluded)
     for i, p in enumerate(patches):

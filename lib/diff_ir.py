@@ -307,6 +307,32 @@ _AUTO_NODES_PER_KIND = {
 }
 
 
+def _topo_sort_widget_adds(only_after, after_widgets):
+    """Order new-widget names so parents land before children.
+
+    Lexicographic add order produces 'AdultVerifyCTA' before 'AssetScrollBox',
+    which fails at apply time because AddWidget can't find a parent that
+    hasn't been added yet. Walk the parent chain via DFS — any parent that's
+    also being added gets visited first. Parents already in base (i.e. not
+    in `only_after`) need no ordering.
+    """
+    visited = set()
+    order = []
+
+    def visit(name):
+        if name in visited or name not in only_after:
+            return
+        visited.add(name)
+        parent = after_widgets[name].get("parent", "")
+        if parent and parent in only_after:
+            visit(parent)
+        order.append(name)
+
+    for name in sorted(only_after):
+        visit(name)
+    return order
+
+
 def _diff_widgets(base_widgets, after_widgets):
     """Widgets-area diff → add_widget / remove_widget / set_widget_property / set_widget_slot_property."""
     adds = []
@@ -316,7 +342,8 @@ def _diff_widgets(base_widgets, after_widgets):
     only_after = set(after_widgets) - set(base_widgets)
     only_base = set(base_widgets) - set(after_widgets)
 
-    for wname in sorted(only_after):
+    add_order = _topo_sort_widget_adds(only_after, after_widgets)
+    for wname in add_order:
         w = after_widgets[wname]
         adds.append({
             "op": "add_widget",
