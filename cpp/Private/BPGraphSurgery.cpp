@@ -223,6 +223,9 @@ FString UBPGraphSurgery::AddNodeCustomEvent(UBlueprint* Blueprint, FString Graph
 	Node->CustomFunctionName = EventName;
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	// Try-2 in residual-issue isolation: SKEL refresh so subsequent
+	// CallFunction(Self.<EventName>) lookups can find this event mid-merge.
+	FKismetEditorUtilities::GenerateBlueprintSkeleton(Blueprint, /*bForceRegeneration*/ true);
 	return Node->GetName();
 }
 
@@ -340,6 +343,65 @@ FString UBPGraphSurgery::AddNodeVariableSet(UBlueprint* Blueprint, FString Graph
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 	return Node->GetName();
+}
+
+namespace
+{
+	UClass* ResolveOwnerClass2(UBlueprint* Blueprint, const FString& OwnerClassPath)
+	{
+		if (!Blueprint) return nullptr;
+		if (OwnerClassPath.IsEmpty() || OwnerClassPath == TEXT("Self"))
+		{
+			return Blueprint->GeneratedClass ? Blueprint->GeneratedClass : Blueprint->ParentClass;
+		}
+		UClass* C = FindObject<UClass>(nullptr, *OwnerClassPath);
+		if (!C) C = LoadObject<UClass>(nullptr, *OwnerClassPath);
+		return C;
+	}
+
+	template <typename TVarNode>
+	FString DoAddVarByClass(UBlueprint* BP, FString GraphName, FName VarName,
+	                        FString OwnerClassPath, int32 PosX, int32 PosY, const TCHAR* Fn)
+	{
+		UEdGraph* Graph = GetGraphByName(BP, GraphName);
+		if (!Graph) return FString();
+		const bool bSelfReq = OwnerClassPath.IsEmpty() || OwnerClassPath == TEXT("Self");
+		TVarNode* Node = NewObject<TVarNode>(Graph);
+		if (bSelfReq)
+		{
+			const FResolvedVarSource Src = ResolveVarSource(BP, VarName);
+			if (!Src.bSelfLocal && !Src.InheritedOwner)
+			{
+				UE_LOG(LogTemp, Error, TEXT("%s: var '%s' not found"), Fn, *VarName.ToString());
+				return FString();
+			}
+			if (Src.bSelfLocal)            Node->VariableReference.SetSelfMember(VarName);
+			else                           Node->VariableReference.SetExternalMember(VarName, Src.InheritedOwner);
+		}
+		else
+		{
+			UClass* Owner = ResolveOwnerClass2(BP, OwnerClassPath);
+			if (!Owner) { UE_LOG(LogTemp, Error, TEXT("%s: owner '%s' not found"), Fn, *OwnerClassPath); return FString(); }
+			Node->VariableReference.SetExternalMember(VarName, Owner);
+		}
+		FinalizeNodePlacement(Node, PosX, PosY, Graph);
+		FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(BP);
+		return Node->GetName();
+	}
+}
+
+FString UBPGraphSurgery::AddNodeVariableGetByClass(UBlueprint* Blueprint, FString GraphName, FName VarName,
+                                                  FString OwnerClassPath, int32 PosX, int32 PosY)
+{
+	return DoAddVarByClass<UK2Node_VariableGet>(Blueprint, GraphName, VarName, OwnerClassPath, PosX, PosY,
+	                                            TEXT("AddNodeVariableGetByClass"));
+}
+
+FString UBPGraphSurgery::AddNodeVariableSetByClass(UBlueprint* Blueprint, FString GraphName, FName VarName,
+                                                  FString OwnerClassPath, int32 PosX, int32 PosY)
+{
+	return DoAddVarByClass<UK2Node_VariableSet>(Blueprint, GraphName, VarName, OwnerClassPath, PosX, PosY,
+	                                            TEXT("AddNodeVariableSetByClass"));
 }
 
 FString UBPGraphSurgery::AddNodeDynamicCast(UBlueprint* Blueprint, FString GraphName, FString TargetClassPath, int32 PosX, int32 PosY)
@@ -772,6 +834,30 @@ FString UBPGraphSurgery::AddNodeGetSubsystem(UBlueprint* Blueprint, FString Grap
 	return Node->GetName();
 }
 
+namespace
+{
+	UEdGraphPin* FindOrSplitPin(UEdGraphNode* Node, FName PinName)
+	{
+		if (!Node) return nullptr;
+		if (UEdGraphPin* Direct = Node->FindPin(PinName)) return Direct;
+		FString PinStr = PinName.ToString();
+		int32 UnderIdx = INDEX_NONE;
+		if (PinStr.FindLastChar(TEXT('_'), UnderIdx) && UnderIdx > 0)
+		{
+			FString ParentName = PinStr.Left(UnderIdx);
+			if (UEdGraphPin* Parent = Node->FindPin(*ParentName))
+			{
+				if (const UEdGraphSchema_K2* K2 = Cast<UEdGraphSchema_K2>(Node->GetSchema()))
+				{
+					K2->SplitPin(Parent);
+					return Node->FindPin(PinName);
+				}
+			}
+		}
+		return nullptr;
+	}
+}
+
 bool UBPGraphSurgery::ConnectPins(UBlueprint* Blueprint, FString GraphName, FString FromNodeName, FName FromPinName, FString ToNodeName, FName ToPinName)
 {
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
@@ -780,8 +866,8 @@ bool UBPGraphSurgery::ConnectPins(UBlueprint* Blueprint, FString GraphName, FStr
 	UEdGraphNode* To = FindNodeByName(Graph, ToNodeName);
 	if (!From || !To) { UE_LOG(LogTemp, Error, TEXT("ConnectPins: node lookup failed From=%s To=%s"), *FromNodeName, *ToNodeName); return false; }
 
-	UEdGraphPin* FromPin = From->FindPin(FromPinName);
-	UEdGraphPin* ToPin = To->FindPin(ToPinName);
+	UEdGraphPin* FromPin = FindOrSplitPin(From, FromPinName);
+	UEdGraphPin* ToPin   = FindOrSplitPin(To,   ToPinName);
 	if (!FromPin || !ToPin)
 	{
 		UE_LOG(LogTemp, Error, TEXT("ConnectPins: pin lookup failed FromPin=%s ToPin=%s"),
@@ -814,7 +900,7 @@ bool UBPGraphSurgery::SetPinDefault(UBlueprint* Blueprint, FString GraphName, FS
 	if (!Graph) return false;
 	UEdGraphNode* Node = FindNodeByName(Graph, NodeName);
 	if (!Node) return false;
-	UEdGraphPin* Pin = Node->FindPin(PinName);
+	UEdGraphPin* Pin = FindOrSplitPin(Node, PinName);
 	if (!Pin) return false;
 	Pin->DefaultValue = Value;
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
@@ -827,7 +913,7 @@ bool UBPGraphSurgery::SetPinDefaultObject(UBlueprint* Blueprint, FString GraphNa
 	if (!Graph) return false;
 	UEdGraphNode* Node = FindNodeByName(Graph, NodeName);
 	if (!Node) return false;
-	UEdGraphPin* Pin = Node->FindPin(PinName);
+	UEdGraphPin* Pin = FindOrSplitPin(Node, PinName);
 	if (!Pin) return false;
 	// P2-Z: empty path means "clear the default object", not "look up empty
 	// path" (which would no-op and silently leave the previous default in place).
@@ -855,7 +941,7 @@ bool UBPGraphSurgery::SetPinDefaultText(UBlueprint* Blueprint, FString GraphName
 	if (!Graph) return false;
 	UEdGraphNode* Node = FindNodeByName(Graph, NodeName);
 	if (!Node) return false;
-	UEdGraphPin* Pin = Node->FindPin(PinName);
+	UEdGraphPin* Pin = FindOrSplitPin(Node, PinName);
 	if (!Pin) return false;
 	Pin->DefaultTextValue = FText::FromString(TextValue);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
@@ -1935,11 +2021,33 @@ namespace
 		{
 			Out.Emplace(TEXT("variable"), VG->VariableReference.GetMemberName().ToString());
 			Out.Emplace(TEXT("op"), TEXT("get"));
+			FString OwnerPath;
+			if (VG->VariableReference.IsSelfContext())
+			{
+				OwnerPath = TEXT("Self");
+			}
+			else if (UClass* MP = VG->VariableReference.GetMemberParentClass())
+			{
+				OwnerPath = (OwningBP && (MP == OwningBP->GeneratedClass || MP == OwningBP->SkeletonGeneratedClass))
+					? FString(TEXT("Self")) : MP->GetPathName();
+			}
+			Out.Emplace(TEXT("variable_class"), OwnerPath);
 		}
 		else if (UK2Node_VariableSet* VS = Cast<UK2Node_VariableSet>(N))
 		{
 			Out.Emplace(TEXT("variable"), VS->VariableReference.GetMemberName().ToString());
 			Out.Emplace(TEXT("op"), TEXT("set"));
+			FString OwnerPath;
+			if (VS->VariableReference.IsSelfContext())
+			{
+				OwnerPath = TEXT("Self");
+			}
+			else if (UClass* MP = VS->VariableReference.GetMemberParentClass())
+			{
+				OwnerPath = (OwningBP && (MP == OwningBP->GeneratedClass || MP == OwningBP->SkeletonGeneratedClass))
+					? FString(TEXT("Self")) : MP->GetPathName();
+			}
+			Out.Emplace(TEXT("variable_class"), OwnerPath);
 		}
 		else if (UK2Node_CustomEvent* CE = Cast<UK2Node_CustomEvent>(N))
 		{
@@ -2638,7 +2746,7 @@ bool UBPGraphSurgery::SetPinMeta(UBlueprint* Blueprint, FString GraphName, FStri
 		if (N && N->GetName() == NodeName) { Node = N; break; }
 	}
 	if (!Node) return false;
-	UEdGraphPin* Pin = Node->FindPin(PinName);
+	UEdGraphPin* Pin = FindOrSplitPin(Node, PinName);
 	if (!Pin) return false;
 
 	// -1 = leave unchanged. 0 / 1 = explicit set.

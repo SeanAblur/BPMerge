@@ -417,8 +417,8 @@ _K2NODE_DISPATCH = {
     "K2Node_IfThenElse":           ("add_node_branch",                _no_meta),
     "K2Node_CustomEvent":          ("add_node_custom_event",          _name_from("event_name")),
     "K2Node_Event":                ("add_node_event",                 _name_from("event_func")),
-    "K2Node_VariableGet":          ("add_node_variable_get",          _name_from("variable")),
-    "K2Node_VariableSet":          ("add_node_variable_set",          _name_from("variable")),
+    "K2Node_VariableGet":          ("add_node_variable_get_by_class", lambda m: (unreal.Name(m.get("variable", "")), str(m.get("variable_class", "Self")))),
+    "K2Node_VariableSet":          ("add_node_variable_set_by_class", lambda m: (unreal.Name(m.get("variable", "")), str(m.get("variable_class", "Self")))),
     "K2Node_DynamicCast":          ("add_node_dynamic_cast",          _str_from("target_class")),
     "K2Node_GetSubsystem":         ("add_node_get_subsystem",         _str_from("subsystem_class")),
 

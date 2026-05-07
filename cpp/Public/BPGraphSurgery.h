@@ -156,6 +156,14 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static FString AddNodeVariableSet(UBlueprint* Blueprint, FString GraphName, FName VarName, int32 PosX, int32 PosY);
 
+	/** by-class variants — accept explicit owner class path ('Self' supported). */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeVariableGetByClass(UBlueprint* Blueprint, FString GraphName, FName VarName,
+	                                         FString OwnerClassPath, int32 PosX, int32 PosY);
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeVariableSetByClass(UBlueprint* Blueprint, FString GraphName, FName VarName,
+	                                         FString OwnerClassPath, int32 PosX, int32 PosY);
+
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static FString AddNodeDynamicCast(UBlueprint* Blueprint, FString GraphName, FString TargetClassPath, int32 PosX, int32 PosY);
 
