@@ -340,11 +340,11 @@ NATIVE layer ── UE 5.2 C++ module. Drop into <YourProject>/Source/.
 
 ```
 SUPPORT  ── not in the runtime path.
-  tools/                 Diagnostic helpers (extract / apply / inspect / dump / audit)
-  tests/                 Integration scenarios — require UE + UBPGraphSurgery
-  tests/unit/            Mock-unreal unit suite — runs without UE
+  tools/                 Diagnostic helpers (extract / apply / inspect / dump)
+  tests/unit/            Mock-unreal unit suite — runs without UE (`python -m unittest discover -s tests/unit`)
+  tests/integration/     UE-commandlet scenarios — require UE 5.2 + UBPGraphSurgery (BP synthesized in-editor, no shipped fixtures)
   examples/              Batch manifest example
-  docs/ir_spec.md        IR v4 schema — patch ops, conflict reasons, apply ordering
+  docs/ir_spec.md        IR v5 schema — patch ops, conflict reasons, apply ordering
   docs/extending.md      Step-by-step recipes for common contributor tasks
   .github/workflows/     CI (unit suite on Python 3.9–3.12)
 ```

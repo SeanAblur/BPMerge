@@ -357,7 +357,7 @@ FString UBPGraphSurgery::AddNodeVariableSet(UBlueprint* Blueprint, FString Graph
 
 namespace
 {
-	UClass* ResolveOwnerClass2(UBlueprint* Blueprint, const FString& OwnerClassPath)
+	UClass* ResolveOwnerClass(UBlueprint* Blueprint, const FString& OwnerClassPath)
 	{
 		if (!Blueprint) return nullptr;
 		if (OwnerClassPath.IsEmpty() || OwnerClassPath == TEXT("Self"))
@@ -390,7 +390,7 @@ namespace
 		}
 		else
 		{
-			UClass* Owner = ResolveOwnerClass2(BP, OwnerClassPath);
+			UClass* Owner = ResolveOwnerClass(BP, OwnerClassPath);
 			if (!Owner) { UE_LOG(LogTemp, Error, TEXT("%s: owner '%s' not found"), Fn, *OwnerClassPath); return FString(); }
 			Node->VariableReference.SetExternalMember(VarName, Owner);
 		}
