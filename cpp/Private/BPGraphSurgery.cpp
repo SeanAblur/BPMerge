@@ -47,6 +47,7 @@ static FString DumpEscape(const FString& In)
 #include "K2Node_MakeArray.h"
 #include "K2Node_SetFieldsInStruct.h"
 #include "K2Node_Select.h"
+#include "K2Node_ConstructObjectFromClass.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonSerializer.h"
 #include "Serialization/JsonWriter.h"
@@ -2030,15 +2031,18 @@ namespace
 		{
 			Out.Emplace(TEXT("variable"), VG->VariableReference.GetMemberName().ToString());
 			Out.Emplace(TEXT("op"), TEXT("get"));
+			// MemberParentClass takes precedence over IsSelfContext — a self-context
+			// VariableGet whose Self pin is wired to an external BP instance still
+			// resolves the variable on that external class.
 			FString OwnerPath;
-			if (VG->VariableReference.IsSelfContext())
-			{
-				OwnerPath = TEXT("Self");
-			}
-			else if (UClass* MP = VG->VariableReference.GetMemberParentClass())
+			if (UClass* MP = VG->VariableReference.GetMemberParentClass())
 			{
 				OwnerPath = (OwningBP && (MP == OwningBP->GeneratedClass || MP == OwningBP->SkeletonGeneratedClass))
 					? FString(TEXT("Self")) : MP->GetPathName();
+			}
+			else if (VG->VariableReference.IsSelfContext())
+			{
+				OwnerPath = TEXT("Self");
 			}
 			Out.Emplace(TEXT("variable_class"), OwnerPath);
 		}
@@ -2047,14 +2051,14 @@ namespace
 			Out.Emplace(TEXT("variable"), VS->VariableReference.GetMemberName().ToString());
 			Out.Emplace(TEXT("op"), TEXT("set"));
 			FString OwnerPath;
-			if (VS->VariableReference.IsSelfContext())
-			{
-				OwnerPath = TEXT("Self");
-			}
-			else if (UClass* MP = VS->VariableReference.GetMemberParentClass())
+			if (UClass* MP = VS->VariableReference.GetMemberParentClass())
 			{
 				OwnerPath = (OwningBP && (MP == OwningBP->GeneratedClass || MP == OwningBP->SkeletonGeneratedClass))
 					? FString(TEXT("Self")) : MP->GetPathName();
+			}
+			else if (VS->VariableReference.IsSelfContext())
+			{
+				OwnerPath = TEXT("Self");
 			}
 			Out.Emplace(TEXT("variable_class"), OwnerPath);
 		}
@@ -2150,6 +2154,29 @@ namespace
 		{
 			Out.Emplace(TEXT("enum_path"),
 				SE->GetEnum() ? SE->GetEnum()->GetPathName() : FString());
+		}
+		else if (N && N->GetClass()->GetName() == TEXT("K2Node_CreateWidget"))
+		{
+			FString ClassPath;
+			if (UK2Node_ConstructObjectFromClass* CO = Cast<UK2Node_ConstructObjectFromClass>(N))
+			{
+				if (UEdGraphPin* ClassPin = CO->GetClassPin())
+				{
+					if (ClassPin->DefaultObject)
+					{
+						UObject* Def = ClassPin->DefaultObject;
+						if (OwningBP && (Def == OwningBP->GeneratedClass || Def == OwningBP->SkeletonGeneratedClass))
+						{
+							ClassPath = TEXT("Self");
+						}
+						else
+						{
+							ClassPath = Def->GetPathName();
+						}
+					}
+				}
+			}
+			Out.Emplace(TEXT("widget_class"), ClassPath);
 		}
 		else if (UK2Node_FormatText* FT = Cast<UK2Node_FormatText>(N))
 		{
@@ -2607,6 +2634,76 @@ bool UBPGraphSurgery::SetVariableNodeReference(UBlueprint* Blueprint, FString Gr
 	return true;
 }
 
+bool UBPGraphSurgery::SetVariableNodeReferenceByClass(UBlueprint* Blueprint, FString GraphName, FString NodeName,
+                                                      FName NewVarName, FString OwnerClassPath)
+{
+	if (!Blueprint) return false;
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return false;
+	UEdGraphNode* Node = nullptr;
+	for (UEdGraphNode* N : Graph->Nodes)
+	{
+		if (N && N->GetName() == NodeName) { Node = N; break; }
+	}
+	if (!Node) return false;
+	const bool bSelf = OwnerClassPath.IsEmpty() || OwnerClassPath == TEXT("Self");
+	UClass* OwnerCls = nullptr;
+	if (!bSelf)
+	{
+		OwnerCls = FindObject<UClass>(nullptr, *OwnerClassPath);
+		if (!OwnerCls) OwnerCls = LoadObject<UClass>(nullptr, *OwnerClassPath);
+		if (!OwnerCls)
+		{
+			UE_LOG(LogTemp, Warning, TEXT("SetVariableNodeReferenceByClass: owner '%s' not found"), *OwnerClassPath);
+			return false;
+		}
+	}
+	auto Apply = [&](FMemberReference& Ref)
+	{
+		if (bSelf)
+		{
+			// Same chain as baseline SetVariableNodeReference: prefer self-local,
+			// fall back to inherited via class chain, else last-resort SetSelfMember.
+			const bool bSelfHasVar = Blueprint->NewVariables.ContainsByPredicate(
+				[&](const FBPVariableDescription& V) { return V.VarName == NewVarName; });
+			UClass* InheritedOwner = nullptr;
+			if (!bSelfHasVar)
+			{
+				UClass* Cls = Blueprint->ParentClass;
+				while (Cls)
+				{
+					if (FindFProperty<FProperty>(Cls, NewVarName)) { InheritedOwner = Cls; break; }
+					Cls = Cls->GetSuperClass();
+				}
+			}
+			if (bSelfHasVar)            Ref.SetSelfMember(NewVarName);
+			else if (InheritedOwner)    Ref.SetExternalMember(NewVarName, InheritedOwner);
+			else                        Ref.SetSelfMember(NewVarName);
+		}
+		else
+		{
+			Ref.SetExternalMember(NewVarName, OwnerCls);
+		}
+	};
+
+	if (UK2Node_VariableGet* VG = Cast<UK2Node_VariableGet>(Node))
+	{
+		Apply(VG->VariableReference);
+		VG->ReconstructNode();
+	}
+	else if (UK2Node_VariableSet* VS = Cast<UK2Node_VariableSet>(Node))
+	{
+		Apply(VS->VariableReference);
+		VS->ReconstructNode();
+	}
+	else
+	{
+		return false;
+	}
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return true;
+}
+
 bool UBPGraphSurgery::SetCallFunctionReference(UBlueprint* Blueprint, FString GraphName, FString NodeName,
                                                FString FunctionClassPath, FName FunctionName)
 {
@@ -2739,6 +2836,40 @@ FString UBPGraphSurgery::AddNodeSelect(UBlueprint* Blueprint, FString GraphName,
 	if (!Graph) return FString();
 	UK2Node_Select* Node = NewObject<UK2Node_Select>(Graph);
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	return Node->GetName();
+}
+
+FString UBPGraphSurgery::AddNodeCreateWidget(UBlueprint* Blueprint, FString GraphName, FString WidgetClassPath, int32 PosX, int32 PosY)
+{
+	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
+	if (!Graph) return FString();
+	// K2Node_CreateWidget header is private to UMGEditor — load via class path.
+	UClass* CWClass = LoadClass<UK2Node>(nullptr, TEXT("/Script/UMGEditor.K2Node_CreateWidget"));
+	if (!CWClass) return FString();
+	UClass* WidgetCls = nullptr;
+	if (!WidgetClassPath.IsEmpty())
+	{
+		WidgetCls = (WidgetClassPath == TEXT("Self"))
+			? Blueprint->GeneratedClass
+			: FindObject<UClass>(nullptr, *WidgetClassPath);
+		if (!WidgetCls && WidgetClassPath != TEXT("Self"))
+			WidgetCls = LoadObject<UClass>(nullptr, *WidgetClassPath);
+	}
+	UK2Node* Node = NewObject<UK2Node>(Graph, CWClass);
+	FinalizeNodePlacement(Node, PosX, PosY, Graph);
+	if (WidgetCls)
+	{
+		Node->AllocateDefaultPins();
+		if (UK2Node_ConstructObjectFromClass* CO = Cast<UK2Node_ConstructObjectFromClass>(Node))
+		{
+			if (UEdGraphPin* ClassPin = CO->GetClassPin())
+			{
+				ClassPin->DefaultObject = WidgetCls;
+			}
+		}
+		Node->ReconstructNode();
+	}
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 	return Node->GetName();
 }

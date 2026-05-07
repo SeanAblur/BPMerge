@@ -279,10 +279,12 @@ def _apply_one(bp, p, id_map, use_deferred=False):
             raise UnsupportedOp(str(ve))
         actual = _resolve(id_map, graph, p["id"])
         if cls in ("K2Node_VariableGet", "K2Node_VariableSet") and "variable" in meta:
-            if not S.set_variable_node_reference(bp, graph, actual, unreal.Name(meta["variable"])):
+            owner = str(meta.get("variable_class", "Self"))
+            if not S.set_variable_node_reference_by_class(
+                    bp, graph, actual, unreal.Name(meta["variable"]), owner):
                 raise UnsupportedOp(
-                    f"set_variable_node_reference returned false for "
-                    f"{cls} {actual} → {meta['variable']!r}"
+                    f"set_variable_node_reference_by_class returned false for "
+                    f"{cls} {actual} → {meta['variable']!r} (owner={owner})"
                 )
             return
         # P2-Z: K2Node_CallFunction (and subclasses) — function reference rewrite.
@@ -507,8 +509,7 @@ _K2NODE_DISPATCH = {
     # (c) — additional long-tail (P2-D extension).
     "K2Node_SetFieldsInStruct":    ("add_node_set_fields_in_struct",  _str_from("struct_path")),
     "K2Node_Select":               ("add_node_select",                _no_meta),
-    # K2Node_CreateWidget intentionally not dispatched — header is private to UMGEditor.
-    # Soft-skips cleanly via the unsupported-class branch.
+    "K2Node_CreateWidget":         ("add_node_create_widget",         _str_from("widget_class")),
 }
 
 

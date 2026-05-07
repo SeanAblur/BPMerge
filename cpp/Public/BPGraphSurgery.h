@@ -164,6 +164,11 @@ public:
 	static FString AddNodeVariableSetByClass(UBlueprint* Blueprint, FString GraphName, FName VarName,
 	                                         FString OwnerClassPath, int32 PosX, int32 PosY);
 
+	/** by-class variant of SetVariableNodeReference — accepts explicit owner. */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static bool SetVariableNodeReferenceByClass(UBlueprint* Blueprint, FString GraphName, FString NodeName,
+	                                            FName NewVarName, FString OwnerClassPath);
+
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static FString AddNodeDynamicCast(UBlueprint* Blueprint, FString GraphName, FString TargetClassPath, int32 PosX, int32 PosY);
 
@@ -596,4 +601,8 @@ public:
 	/** (c) — Select. Variant pin types added/removed dynamically; no required meta. */
 	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
 	static FString AddNodeSelect(UBlueprint* Blueprint, FString GraphName, int32 PosX, int32 PosY);
+
+	/** Spawn K2Node_CreateWidget via reflection (header is private to UMGEditor). */
+	UFUNCTION(BlueprintCallable, Category = "BP Surgery|Primitive")
+	static FString AddNodeCreateWidget(UBlueprint* Blueprint, FString GraphName, FString WidgetClassPath, int32 PosX, int32 PosY);
 };

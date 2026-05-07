@@ -31,7 +31,6 @@ LONGTAIL_CLASSES = [
     ("K2Node_MakeMap", {"key_type": "Name", "value_type": "int"}),
     ("K2Node_MakeSet", {"element_type": "Name"}),
     # UMG / spawning
-    ("K2Node_CreateWidget", {"widget_class": "/Game/UI/W_Sample.W_Sample_C"}),
     ("K2Node_SpawnActorFromClass", {"actor_class": "/Game/Actors/BP_Foo.BP_Foo_C"}),
     ("K2Node_ConstructObjectFromClass", {"object_class": "/Script/Engine.Object"}),
     # Timeline / async
@@ -89,6 +88,7 @@ SUPPORTED_CLASSES = [
     ("K2Node_MakeArray", {}),
     ("K2Node_SetFieldsInStruct", {"struct_path": "/Script/CoreUObject.Vector"}),
     ("K2Node_Select", {}),
+    ("K2Node_CreateWidget", {"widget_class": "/Game/UI/W_Sample.W_Sample_C"}),
 ]
 
 
