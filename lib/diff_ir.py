@@ -51,6 +51,11 @@ def _node_guid_rewrite(base_g, after_g):
 # (the apply layer raises UnsupportedOp to be soft-skipped, which is fine —
 # we'd rather miss a non-critical meta update than corrupt the BP).
 _REBINDABLE_META_KEYS_BY_CLASS = {
+    # NOTE: variable_class intentionally NOT a rebindable key — diffing it triggers
+    # set_node_meta on every BP-internal VariableGet/Set in real BPs (which have
+    # the field newly populated post-IR-v5), and that flood hits the apply layer's
+    # ReconstructNode path on nodes that were perfectly valid, leaving them in
+    # broken state. variable_class is consumed only by add_node dispatch.
     "K2Node_VariableGet": ("variable",),
     "K2Node_VariableSet": ("variable",),
     # P2-Z: same-ID CallFunction nodes whose underlying UFunction was reassigned.

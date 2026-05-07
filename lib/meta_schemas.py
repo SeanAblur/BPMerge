@@ -24,8 +24,9 @@ backward-compatible while we incrementally tighten coverage.
 # Common shapes — referenced from the per-class schemas to avoid duplication.
 _VARIABLE_NODE = {
     "required": ["variable"],
-    "optional": ["op"],          # "get" / "set" — readback hint, ignored on apply
+    "optional": ["op", "variable_class"],   # op = "get" / "set"; variable_class = "Self" or class path
     "name_like": ["variable"],
+    "string":    ["variable_class"],
 }
 
 
@@ -88,6 +89,7 @@ META_SCHEMAS = {
     # (c) extension — additional long-tail.
     "K2Node_SetFieldsInStruct": {"required": ["struct_path"], "string": ["struct_path"]},
     "K2Node_Select":            {"required": []},
+    "K2Node_CreateWidget":      {"required": ["widget_class"], "string": ["widget_class"]},
 }
 
 

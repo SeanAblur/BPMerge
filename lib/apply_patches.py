@@ -74,6 +74,14 @@ def apply_patches(blueprint, patches):
         sorted_iter = iter(sorted_adds)
         patches = [next(sorted_iter) if p.get("op") == "add_widget" else p for p in patches]
 
+    # NOTE: add_node topological sort (CustomEvent-first) intentionally disabled —
+    # in real BPs CustomEvent nodes can carry references to inherited variables
+    # whose class shape is still in flux during a merge sequence. Forcing them
+    # to land before the rest of the add_node group reorders graph mutations
+    # in a way that breaks LY_RenderModal-style class-shape merges. The
+    # CallFunction(Self.<X>) SKEL fallback path handles late-bound function
+    # visibility separately.
+
     id_map = {}
     deferred_added = 0  # number of add_variable ops actually deferred (skips excluded)
     for i, p in enumerate(patches):
@@ -466,6 +474,8 @@ _K2NODE_DISPATCH = {
     # (c) — additional long-tail (P2-D extension).
     "K2Node_SetFieldsInStruct":    ("add_node_set_fields_in_struct",  _str_from("struct_path")),
     "K2Node_Select":               ("add_node_select",                _no_meta),
+    # K2Node_CreateWidget intentionally not dispatched — header is private to UMGEditor.
+    # Soft-skips cleanly via the unsupported-class branch.
 }
 
 

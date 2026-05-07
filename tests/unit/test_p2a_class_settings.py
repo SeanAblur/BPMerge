@@ -34,7 +34,7 @@ def _ir_with_var_node(parent_class, var_name, *, node_id="K2Node_VariableGet_0")
         node_id: {
             "class": "K2Node_VariableGet",
             "pos": [0, 0],
-            "meta": {"op": "get", "variable": var_name},
+            "meta": {"op": "get", "variable": var_name, "variable_class": "Self"},
             "pins": {var_name: {"dir": 1, "default": ""}, "self": {"dir": 1, "default": ""}},
         }
     }
