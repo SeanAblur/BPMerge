@@ -74,13 +74,46 @@ def apply_patches(blueprint, patches):
         sorted_iter = iter(sorted_adds)
         patches = [next(sorted_iter) if p.get("op") == "add_widget" else p for p in patches]
 
-    # NOTE: add_node topological sort (CustomEvent-first) intentionally disabled —
-    # in real BPs CustomEvent nodes can carry references to inherited variables
-    # whose class shape is still in flux during a merge sequence. Forcing them
-    # to land before the rest of the add_node group reorders graph mutations
-    # in a way that breaks LY_RenderModal-style class-shape merges. The
-    # CallFunction(Self.<X>) SKEL fallback path handles late-bound function
-    # visibility separately.
+    # NOTE: a global add_node CustomEvent-first reorder breaks LY_RenderModal —
+    # CustomEvent insertion mid-class-shape merge corrupts BPs that don't have
+    # a Self.<event> dependency. Apply a tighter rule instead: only those
+    # CustomEvents whose event_name matches a sibling CallFunction's
+    # `Self.<event_name>` get hoisted, and only ahead of that specific caller.
+    add_node_patches = [(i, p) for i, p in enumerate(patches) if p.get("op") == "add_node"]
+    if add_node_patches:
+        ce_by_name = {}    # event_name -> patch index in `patches`
+        for i, p in add_node_patches:
+            if p.get("class") == "K2Node_CustomEvent":
+                en = p.get("meta", {}).get("event_name", "")
+                if en:
+                    ce_by_name[en] = i
+        moves = []  # (from_index, to_index_in_patches): place CustomEvent right before its first Self.X caller.
+        for i, p in add_node_patches:
+            if p.get("class") != "K2Node_CallFunction": continue
+            fn = str(p.get("meta", {}).get("function", ""))
+            if not fn.startswith("Self."): continue
+            ev = fn[len("Self."):]
+            ce_idx = ce_by_name.get(ev)
+            if ce_idx is not None and ce_idx > i:
+                moves.append((ce_idx, i))
+        if moves:
+            patches = list(patches)
+            # Process in descending source order so earlier moves don't shift indices.
+            for src, dst in sorted(moves, key=lambda t: -t[0]):
+                ce = patches.pop(src)
+                # The CallFunction's index may have shifted up by one when src < its old idx;
+                # but moves were collected from the unmodified list, so dst is also stale.
+                # Simpler: re-find the CallFunction and insert before it.
+                target_id = None
+                for j, q in enumerate(patches):
+                    if q.get("op") == "add_node" and q.get("class") == "K2Node_CallFunction" and \
+                       q.get("meta", {}).get("function", "") == f"Self.{ce['meta']['event_name']}":
+                        target_id = j; break
+                if target_id is not None:
+                    patches.insert(target_id, ce)
+                else:
+                    # Fall back: prepend to the patch list (shouldn't normally hit).
+                    patches.insert(0, ce)
 
     id_map = {}
     deferred_added = 0  # number of add_variable ops actually deferred (skips excluded)

@@ -177,6 +177,15 @@ FString UBPGraphSurgery::AddNodeCallFunction(UBlueprint* Blueprint, FString Grap
 	{
 		Fn = Blueprint->SkeletonGeneratedClass->FindFunctionByName(FuncName);
 	}
+	if (!Fn && ClassPath == TEXT("Self"))
+	{
+		// Late-bound function — a sibling add_node K2Node_CustomEvent for
+		// `FuncName` might not have run yet, so the SKEL hasn't picked it up.
+		// Force a refresh and retry once.
+		FKismetEditorUtilities::GenerateBlueprintSkeleton(Blueprint, /*bForceRegeneration*/ true);
+		if (Blueprint->SkeletonGeneratedClass) Fn = Blueprint->SkeletonGeneratedClass->FindFunctionByName(FuncName);
+		if (!Fn && Blueprint->GeneratedClass)  Fn = Blueprint->GeneratedClass->FindFunctionByName(FuncName);
+	}
 	if (!Fn) { UE_LOG(LogTemp, Error, TEXT("AddNodeCallFunction: fn %s::%s not found"), *ClassPath, *FuncName.ToString()); return FString(); }
 
 	UK2Node_CallFunction* Node = NewObject<UK2Node_CallFunction>(Graph);
