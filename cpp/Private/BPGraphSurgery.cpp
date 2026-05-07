@@ -170,6 +170,13 @@ FString UBPGraphSurgery::AddNodeCallFunction(UBlueprint* Blueprint, FString Grap
 	if (!OwnerClass) { UE_LOG(LogTemp, Error, TEXT("AddNodeCallFunction: class not found %s"), *ClassPath); return FString(); }
 
 	UFunction* Fn = OwnerClass->FindFunctionByName(FuncName);
+	// Newly-added functions live on the SKEL class until the BP recompiles. Fall
+	// back to the skeleton class when the GeneratedClass lookup misses — typical
+	// during a merge sequence where add_graph + add_node are applied together.
+	if (!Fn && ClassPath == TEXT("Self") && Blueprint->SkeletonGeneratedClass)
+	{
+		Fn = Blueprint->SkeletonGeneratedClass->FindFunctionByName(FuncName);
+	}
 	if (!Fn) { UE_LOG(LogTemp, Error, TEXT("AddNodeCallFunction: fn %s::%s not found"), *ClassPath, *FuncName.ToString()); return FString(); }
 
 	UK2Node_CallFunction* Node = NewObject<UK2Node_CallFunction>(Graph);
@@ -234,24 +241,76 @@ FString UBPGraphSurgery::AddNodeEvent(UBlueprint* Blueprint, FString GraphName, 
 	return Node->GetName();
 }
 
+namespace
+{
+	// Locate `VarName` on the BP itself (NewVariables) or anywhere up its ancestor
+	// chain (parent class FProperty, including UMG component pointer properties).
+	// Returns nullptr if not found anywhere.
+	struct FResolvedVarSource
+	{
+		bool   bSelfLocal = false;
+		UClass* InheritedOwner = nullptr;
+	};
+	FResolvedVarSource ResolveVarSource(UBlueprint* Blueprint, FName VarName)
+	{
+		FResolvedVarSource R;
+		if (!Blueprint || VarName.IsNone()) return R;
+		for (const FBPVariableDescription& V : Blueprint->NewVariables)
+		{
+			if (V.VarName == VarName) { R.bSelfLocal = true; return R; }
+		}
+		// UMG widget tree members are exposed as self properties on the BP's
+		// GeneratedClass *after* compile. Inside a merge sequence the class hasn't
+		// recompiled yet — search the WidgetTree directly so add_node patches
+		// against an in-flight component still resolve.
+		if (UWidgetBlueprint* WBP = Cast<UWidgetBlueprint>(Blueprint))
+		{
+			if (WBP->WidgetTree && WBP->WidgetTree->FindWidget(VarName))
+			{
+				R.bSelfLocal = true;
+				return R;
+			}
+		}
+		// Walk both the GeneratedClass *and* the SkeletonGeneratedClass chains.
+		// During a merge sequence (multiple add_variable / add_graph patches in
+		// flight), only the SKEL chain is refreshed — searching just GeneratedClass
+		// misses freshly-added inherited / parent-class members.
+		auto WalkChain = [&](UClass* Start) -> UClass* {
+			while (Start)
+			{
+				if (FindFProperty<FProperty>(Start, VarName)) return Start;
+				Start = Start->GetSuperClass();
+			}
+			return nullptr;
+		};
+		if (UClass* Owner = WalkChain(Blueprint->GeneratedClass)) { R.InheritedOwner = Owner; return R; }
+		if (UClass* Owner = WalkChain(Blueprint->SkeletonGeneratedClass)) { R.InheritedOwner = Owner; return R; }
+		if (UClass* Owner = WalkChain(Blueprint->ParentClass)) { R.InheritedOwner = Owner; return R; }
+		return R;
+	}
+}
+
 FString UBPGraphSurgery::AddNodeVariableGet(UBlueprint* Blueprint, FString GraphName, FName VarName, int32 PosX, int32 PosY)
 {
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
 	if (!Graph) return FString();
 
-	bool bFound = false;
-	for (const FBPVariableDescription& V : Blueprint->NewVariables)
+	const FResolvedVarSource Src = ResolveVarSource(Blueprint, VarName);
+	if (!Src.bSelfLocal && !Src.InheritedOwner)
 	{
-		if (V.VarName == VarName) { bFound = true; break; }
-	}
-	if (!bFound)
-	{
-		UE_LOG(LogTemp, Error, TEXT("AddNodeVariableGet: var '%s' not in NewVariables"), *VarName.ToString());
+		UE_LOG(LogTemp, Error, TEXT("AddNodeVariableGet: var '%s' not found (self+inherited)"), *VarName.ToString());
 		return FString();
 	}
 
 	UK2Node_VariableGet* Node = NewObject<UK2Node_VariableGet>(Graph);
-	Node->VariableReference.SetSelfMember(VarName);
+	if (Src.bSelfLocal)
+	{
+		Node->VariableReference.SetSelfMember(VarName);
+	}
+	else
+	{
+		Node->VariableReference.SetExternalMember(VarName, Src.InheritedOwner);
+	}
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 	return Node->GetName();
@@ -262,19 +321,22 @@ FString UBPGraphSurgery::AddNodeVariableSet(UBlueprint* Blueprint, FString Graph
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
 	if (!Graph) return FString();
 
-	bool bFound = false;
-	for (const FBPVariableDescription& V : Blueprint->NewVariables)
+	const FResolvedVarSource Src = ResolveVarSource(Blueprint, VarName);
+	if (!Src.bSelfLocal && !Src.InheritedOwner)
 	{
-		if (V.VarName == VarName) { bFound = true; break; }
-	}
-	if (!bFound)
-	{
-		UE_LOG(LogTemp, Error, TEXT("AddNodeVariableSet: var '%s' not in NewVariables"), *VarName.ToString());
+		UE_LOG(LogTemp, Error, TEXT("AddNodeVariableSet: var '%s' not found (self+inherited)"), *VarName.ToString());
 		return FString();
 	}
 
 	UK2Node_VariableSet* Node = NewObject<UK2Node_VariableSet>(Graph);
-	Node->VariableReference.SetSelfMember(VarName);
+	if (Src.bSelfLocal)
+	{
+		Node->VariableReference.SetSelfMember(VarName);
+	}
+	else
+	{
+		Node->VariableReference.SetExternalMember(VarName, Src.InheritedOwner);
+	}
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
 	return Node->GetName();
@@ -417,14 +479,35 @@ namespace
 			return nullptr;
 		}
 		FMulticastDelegateProperty* DelegateProp = FindFProperty<FMulticastDelegateProperty>(OwnerClass, DelegateName);
+		UClass* DelegateOwner = OwnerClass;
+		bool bSelfContext = true;
 		if (!DelegateProp)
 		{
-			UE_LOG(LogTemp, Error, TEXT("SetupDelegateNode: delegate '%s' not found on %s"),
+			// Walk component / object properties on the BP — UMG widgets carry
+			// multicast delegates (Button.OnHovered, etc.) on the component class
+			// itself, not on the owning BP. The non-self-context variant of
+			// SetFromProperty handles the indirection.
+			for (TFieldIterator<FObjectProperty> PIter(OwnerClass, EFieldIteratorFlags::IncludeSuper); PIter; ++PIter)
+			{
+				FObjectProperty* OP = *PIter;
+				if (!OP || !OP->PropertyClass) continue;
+				if (FMulticastDelegateProperty* CompDel = FindFProperty<FMulticastDelegateProperty>(OP->PropertyClass, DelegateName))
+				{
+					DelegateProp = CompDel;
+					DelegateOwner = OP->PropertyClass;
+					bSelfContext = false;
+					break;
+				}
+			}
+		}
+		if (!DelegateProp)
+		{
+			UE_LOG(LogTemp, Error, TEXT("SetupDelegateNode: delegate '%s' not found on %s (self+components)"),
 				*DelegateName.ToString(), *OwnerClass->GetName());
 			return nullptr;
 		}
 		TNode* Node = NewObject<TNode>(Graph);
-		Node->SetFromProperty(DelegateProp, /*bSelfContext*/ true, OwnerClass);
+		Node->SetFromProperty(DelegateProp, bSelfContext, DelegateOwner);
 		Node->NodePosX = PosX;
 		Node->NodePosY = PosY;
 		Graph->AddNode(Node, /*bFromUI*/ false, /*bSelectNewNode*/ false);
@@ -501,15 +584,30 @@ FString UBPGraphSurgery::AddNodeComponentBoundEvent(UBlueprint* Blueprint, FStri
 
 	// Component property -- UMG WidgetBlueprint BindWidget variable, or Component property on Actor BP
 	FObjectProperty* CompProp = FindFProperty<FObjectProperty>(OwnerClass, ComponentName);
-	if (!CompProp)
+	if (!CompProp && Blueprint->SkeletonGeneratedClass)
 	{
-		UE_LOG(LogTemp, Error, TEXT("AddNodeComponentBoundEvent: component '%s' not found"), *ComponentName.ToString());
-		return FString();
+		CompProp = FindFProperty<FObjectProperty>(Blueprint->SkeletonGeneratedClass, ComponentName);
 	}
-	UClass* CompClass = CompProp->PropertyClass;
+	UClass* CompClass = nullptr;
+	if (CompProp)
+	{
+		CompClass = CompProp->PropertyClass;
+	}
+	else if (UWidgetBlueprint* WBP = Cast<UWidgetBlueprint>(Blueprint))
+	{
+		// Pre-compile widget tree access — the component property hasn't been
+		// re-exported to GeneratedClass yet but is reachable via WidgetTree.
+		if (WBP->WidgetTree)
+		{
+			if (UWidget* W = WBP->WidgetTree->FindWidget(ComponentName))
+			{
+				CompClass = W->GetClass();
+			}
+		}
+	}
 	if (!CompClass)
 	{
-		UE_LOG(LogTemp, Error, TEXT("AddNodeComponentBoundEvent: component class missing"));
+		UE_LOG(LogTemp, Error, TEXT("AddNodeComponentBoundEvent: component '%s' not found (self+widgettree)"), *ComponentName.ToString());
 		return FString();
 	}
 	FMulticastDelegateProperty* DelegateProp = FindFProperty<FMulticastDelegateProperty>(CompClass, DelegateName);
@@ -521,7 +619,21 @@ FString UBPGraphSurgery::AddNodeComponentBoundEvent(UBlueprint* Blueprint, FStri
 	}
 
 	UK2Node_ComponentBoundEvent* Node = NewObject<UK2Node_ComponentBoundEvent>(Graph);
-	Node->InitializeComponentBoundEventParams(CompProp, DelegateProp);
+	if (CompProp)
+	{
+		Node->InitializeComponentBoundEventParams(CompProp, DelegateProp);
+	}
+	else
+	{
+		// WidgetTree-fallback path — set the property names directly so the
+		// node identifies the bind target even before recompile exposes the
+		// component as a class property.
+		Node->ComponentPropertyName = ComponentName;
+		Node->DelegatePropertyName  = DelegateName;
+		Node->EventReference.SetFromField<UFunction>(DelegateProp->SignatureFunction, /*bIsConsideredSelfContext*/ false);
+		Node->CustomFunctionName = FName(*FString::Printf(TEXT("BndEvt__%s_%s_K2Node_ComponentBoundEvent"),
+			*ComponentName.ToString(), *DelegateName.ToString()));
+	}
 	Node->NodePosX = PosX;
 	Node->NodePosY = PosY;
 	Graph->AddNode(Node, false, false);
@@ -598,12 +710,20 @@ FString UBPGraphSurgery::AddNodePromotableOperator(UBlueprint* Blueprint, FStrin
 	UEdGraph* Graph = GetGraphByName(Blueprint, GraphName);
 	if (!Graph) return FString();
 	UK2Node_PromotableOperator* Node = NewObject<UK2Node_PromotableOperator>(Graph);
-	// OperationName is a private FName member; UE 5.2 exposes only SetFromFunction(UFunction*),
-	// which would require resolving the underlying KismetMathLibrary symbol per operator.
-	// Property reflection is the simplest stable path that survives without engine modification.
+	// OperationName is a private FName member; set via reflection to seed the
+	// node identity. We then lookup the underlying KismetMathLibrary UFunction
+	// and run SetFromFunction so GetTargetFunction() returns it (without that,
+	// IR re-extraction sees no function and reports operator=None on round-trip).
 	if (FNameProperty* NameProp = FindFProperty<FNameProperty>(UK2Node_PromotableOperator::StaticClass(), TEXT("OperationName")))
 	{
 		NameProp->SetPropertyValue_InContainer(Node, OperationName);
+	}
+	if (UClass* MathLib = LoadObject<UClass>(nullptr, TEXT("/Script/Engine.KismetMathLibrary")))
+	{
+		if (UFunction* Fn = MathLib->FindFunctionByName(OperationName))
+		{
+			Node->SetFromFunction(Fn);
+		}
 	}
 	FinalizeNodePlacement(Node, PosX, PosY, Graph);
 	Node->ReconstructNode();
@@ -1184,6 +1304,11 @@ bool UBPGraphSurgery::AddFunctionGraph(UBlueprint* Blueprint, FName FunctionName
 
 	FBlueprintEditorUtils::AddFunctionGraph<UClass>(Blueprint, NewGraph, /*bIsUserCreated*/ true, /*SignatureFromClass*/ nullptr);
 	FBlueprintEditorUtils::MarkBlueprintAsStructurallyModified(Blueprint);
+	// Mid-merge SKEL refresh: subsequent add_node patches that reference this
+	// new function via Self.<func> need it visible on Blueprint->SkeletonGeneratedClass.
+	// Without an explicit skeleton refresh AddFunctionGraph leaves it stale until
+	// the end-of-sequence compile.
+	FKismetEditorUtilities::GenerateBlueprintSkeleton(Blueprint, /*bForceRegeneration*/ true);
 	return true;
 }
 
@@ -1770,7 +1895,17 @@ namespace
 	void GetNodeMetaPairs(UEdGraphNode* N, UBlueprint* OwningBP,
 	                      TArray<TPair<FString, FString>>& Out)
 	{
-		if (UK2Node_CallFunction* CF = Cast<UK2Node_CallFunction>(N))
+		// PromotableOperator subclass-of-CallFunction must be checked first —
+		// otherwise the parent branch grabs it and emits `function` instead of
+		// the operator-specific `operator` meta key.
+		if (UK2Node_PromotableOperator* PO = Cast<UK2Node_PromotableOperator>(N))
+		{
+			if (UFunction* Fn = PO->GetTargetFunction())
+			{
+				Out.Emplace(TEXT("operator"), Fn->GetName());
+			}
+		}
+		else if (UK2Node_CallFunction* CF = Cast<UK2Node_CallFunction>(N))
 		{
 			if (UFunction* Fn = CF->GetTargetFunction())
 			{
@@ -1809,6 +1944,14 @@ namespace
 		else if (UK2Node_CustomEvent* CE = Cast<UK2Node_CustomEvent>(N))
 		{
 			Out.Emplace(TEXT("event_name"), CE->CustomFunctionName.ToString());
+		}
+		// ComponentBoundEvent subclass-of-Event must be checked before Event — otherwise
+		// the parent branch grabs it and emits event_func/parent_class instead of
+		// the component-specific component_name/delegate_name pair.
+		else if (UK2Node_ComponentBoundEvent* CBE = Cast<UK2Node_ComponentBoundEvent>(N))
+		{
+			Out.Emplace(TEXT("component_name"), CBE->ComponentPropertyName.ToString());
+			Out.Emplace(TEXT("delegate_name"), CBE->DelegatePropertyName.ToString());
 		}
 		else if (UK2Node_Event* Ev = Cast<UK2Node_Event>(N))
 		{
@@ -1881,12 +2024,6 @@ namespace
 			Out.Emplace(TEXT("struct_path"),
 				BS->StructType ? BS->StructType->GetPathName() : FString());
 		}
-		else if (UK2Node_ComponentBoundEvent* CBE = Cast<UK2Node_ComponentBoundEvent>(N))
-		{
-			// ComponentBoundEvent cast must come before BaseMCDelegate (derives from it).
-			Out.Emplace(TEXT("component_name"), CBE->ComponentPropertyName.ToString());
-			Out.Emplace(TEXT("delegate_name"), CBE->DelegatePropertyName.ToString());
-		}
 		else if (UK2Node_BaseMCDelegate* DG = Cast<UK2Node_BaseMCDelegate>(N))
 		{
 			// Covers Call/Add/Remove/Assign/Clear delegate (all derived from BaseMCDelegate).
@@ -1896,16 +2033,6 @@ namespace
 		{
 			Out.Emplace(TEXT("enum_path"),
 				SE->GetEnum() ? SE->GetEnum()->GetPathName() : FString());
-		}
-		else if (UK2Node_PromotableOperator* PO = Cast<UK2Node_PromotableOperator>(N))
-		{
-			// PromotableOperator inherits from UK2Node_CallFunction internally — the operator
-			// identity is encoded in the underlying function name (e.g. "Add_IntInt", "Subtract").
-			// Use the public function-reference accessor.
-			if (UFunction* Fn = PO->GetTargetFunction())
-			{
-				Out.Emplace(TEXT("operator"), Fn->GetName());
-			}
 		}
 		else if (UK2Node_FormatText* FT = Cast<UK2Node_FormatText>(N))
 		{
