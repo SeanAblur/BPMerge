@@ -96,6 +96,168 @@ def _diff_class_settings(base_cs, after_cs):
     return patches
 
 
+def _initial_pin_default_patches(graph_name, node_id, pin_name, pin):
+    """For a NEWLY-added node, emit set_default* patches for any non-empty default.
+    Default-empty fields are skipped (the apply layer's AllocateDefaultPins handles them).
+    """
+    patches = []
+    if pin.get("default", ""):
+        patches.append({"op": "set_default", "graph": graph_name,
+                        "id": node_id, "pin": pin_name, "value": pin["default"]})
+    if pin.get("default_text", ""):
+        patches.append({"op": "set_default_text", "graph": graph_name,
+                        "id": node_id, "pin": pin_name, "text": pin["default_text"]})
+    if pin.get("default_object", ""):
+        patches.append({"op": "set_default_object", "graph": graph_name,
+                        "id": node_id, "pin": pin_name, "object_path": pin["default_object"]})
+    return patches
+
+
+def _changed_pin_default_patches(graph_name, node_id, pin_name, base_pin, after_pin):
+    """For a node present on both sides, emit set_default* patches only for pin
+    default fields that actually changed. Empty-to-empty comparisons are no-ops.
+    """
+    patches = []
+    if base_pin.get("default", "") != after_pin.get("default", ""):
+        patches.append({"op": "set_default", "graph": graph_name,
+                        "id": node_id, "pin": pin_name, "value": after_pin.get("default", "")})
+    if base_pin.get("default_text", "") != after_pin.get("default_text", ""):
+        patches.append({"op": "set_default_text", "graph": graph_name,
+                        "id": node_id, "pin": pin_name, "text": after_pin.get("default_text", "")})
+    if base_pin.get("default_object", "") != after_pin.get("default_object", ""):
+        patches.append({"op": "set_default_object", "graph": graph_name,
+                        "id": node_id, "pin": pin_name,
+                        "object_path": after_pin.get("default_object", "")})
+    return patches
+
+
+def _pin_meta_patch(graph_name, node_id, pin_name, base_pin, after_pin):
+    """P2-B.2: emit a single consolidated set_pin_meta patch per pin when any
+    visual attribute (advanced/hidden/orphaned/friendly_name) changed. Returns
+    None when nothing changed — caller appends only on truthy.
+
+    Defaults (False / "") are reflected as explicit fields so the apply layer
+    can clear them, not just set them.
+    """
+    changed = {}
+    for key in ("advanced", "hidden", "orphaned"):
+        if bool(base_pin.get(key, False)) != bool(after_pin.get(key, False)):
+            changed[key] = bool(after_pin.get(key, False))
+    if base_pin.get("friendly_name", "") != after_pin.get("friendly_name", ""):
+        changed["friendly_name"] = after_pin.get("friendly_name", "")
+    if not changed:
+        return None
+    return {"op": "set_pin_meta", "graph": graph_name,
+            "id": node_id, "pin": pin_name, "fields": changed}
+
+
+def _node_meta_rebind_patch(graph_name, node_id, cls, base_meta, after_meta):
+    """Emit set_node_meta only for the keys the apply layer can act on
+    (_REBINDABLE_META_KEYS_BY_CLASS). Other meta drift is silently ignored —
+    we'd rather miss a non-critical update than corrupt the BP.
+
+    Returns None when no rebindable key changed.
+    """
+    rebindable = _REBINDABLE_META_KEYS_BY_CLASS.get(cls, ())
+    if not rebindable:
+        return None
+    changed = {k: after_meta[k] for k in rebindable
+               if k in after_meta and base_meta.get(k) != after_meta[k]}
+    if not changed:
+        return None
+    return {"op": "set_node_meta", "graph": graph_name,
+            "id": node_id, "class": cls, "meta": changed}
+
+
+def _diff_added_nodes(graph_name, after_nodes, added_ids):
+    """For each newly-added node id, emit add_node + non-empty pin defaults."""
+    add_patches = []
+    default_patches = []
+    for node_id in sorted(added_ids):
+        node = after_nodes[node_id]
+        add_patches.append({
+            "op": "add_node", "graph": graph_name,
+            "id": node_id, "class": node["class"],
+            "pos": list(node["pos"]), "meta": dict(node["meta"]),
+        })
+        for pin_name, pin in sorted(node["pins"].items()):
+            default_patches.extend(
+                _initial_pin_default_patches(graph_name, node_id, pin_name, pin)
+            )
+    return add_patches, default_patches
+
+
+def _diff_common_nodes(graph_name, base_nodes, after_nodes, common_ids):
+    """For nodes present on both sides, emit set_pos / set_node_meta / pin default*
+    / set_pin_meta only for the things that changed. Class is treated as immutable:
+    a class change isn't expressible as a patch op, so meta diff is skipped when
+    base.class != after.class (the node still gets through unchanged by intent).
+    """
+    pos_patches = []
+    default_patches = []
+    meta_patches = []
+    pin_meta_patches = []
+    for node_id in sorted(common_ids):
+        base_node = base_nodes[node_id]
+        after_node = after_nodes[node_id]
+
+        if list(base_node["pos"]) != list(after_node["pos"]):
+            pos_patches.append({"op": "set_pos", "graph": graph_name,
+                                "id": node_id, "pos": list(after_node["pos"])})
+
+        if base_node.get("class") == after_node.get("class"):
+            meta_patch = _node_meta_rebind_patch(
+                graph_name, node_id, after_node["class"],
+                base_node.get("meta", {}) or {},
+                after_node.get("meta", {}) or {},
+            )
+            if meta_patch is not None:
+                meta_patches.append(meta_patch)
+
+        for pin_name, after_pin in sorted(after_node["pins"].items()):
+            base_pin = base_node["pins"].get(pin_name)
+            if not base_pin:
+                continue
+            default_patches.extend(
+                _changed_pin_default_patches(
+                    graph_name, node_id, pin_name, base_pin, after_pin,
+                )
+            )
+            pm = _pin_meta_patch(graph_name, node_id, pin_name, base_pin, after_pin)
+            if pm is not None:
+                pin_meta_patches.append(pm)
+
+    return pos_patches, default_patches, meta_patches, pin_meta_patches
+
+
+def _link_key(link):
+    # Include from_idx — multi-link fan-out with different order is a distinct key
+    # so connect/disconnect doesn't lose execution-order semantics.
+    return (tuple(link["from"]), link.get("from_idx", 0), tuple(link["to"]))
+
+
+def _diff_links(graph_name, base_g, after_g, removed_node_ids):
+    """Symmetric-difference the link sets; suppress disconnect when either endpoint
+    is already going away as a remove_node (the link disappears for free)."""
+    base_links = {_link_key(L) for L in base_g.get("links", [])}
+    after_links = {_link_key(L) for L in after_g.get("links", [])}
+
+    connect_patches = [
+        {"op": "connect", "graph": graph_name,
+         "from": list(f), "from_idx": idx, "to": list(t)}
+        for (f, idx, t) in sorted(after_links - base_links)
+    ]
+    disconnect_patches = []
+    for (f, idx, t) in sorted(base_links - after_links):
+        if f[0] in removed_node_ids or t[0] in removed_node_ids:
+            continue
+        disconnect_patches.append({
+            "op": "disconnect", "graph": graph_name,
+            "from": list(f), "from_idx": idx, "to": list(t),
+        })
+    return connect_patches, disconnect_patches
+
+
 def _diff_one_graph(graph_name, base_g, after_g):
     # P2-C: rewrite after's node ids to match base when NodeGuid matches.
     after_g = _node_guid_rewrite(base_g, after_g)
@@ -108,120 +270,24 @@ def _diff_one_graph(graph_name, base_g, after_g):
     removed = base_ids - after_ids
     common = base_ids & after_ids
 
-    add_patches = []
-    pos_patches = []
-    default_patches = []
-    meta_patches = []
-
-    for nid in sorted(added):
-        n = after_nodes[nid]
-        add_patches.append({
-            "op": "add_node", "graph": graph_name,
-            "id": nid, "class": n["class"],
-            "pos": list(n["pos"]), "meta": dict(n["meta"]),
-        })
-        for pname, p in sorted(n["pins"].items()):
-            if p.get("default", ""):
-                default_patches.append({
-                    "op": "set_default", "graph": graph_name,
-                    "id": nid, "pin": pname, "value": p["default"],
-                })
-            if p.get("default_text", ""):
-                default_patches.append({
-                    "op": "set_default_text", "graph": graph_name,
-                    "id": nid, "pin": pname, "text": p["default_text"],
-                })
-            if p.get("default_object", ""):
-                default_patches.append({
-                    "op": "set_default_object", "graph": graph_name,
-                    "id": nid, "pin": pname, "object_path": p["default_object"],
-                })
-
-    pin_meta_patches = []
-    for nid in sorted(common):
-        bn = base_nodes[nid]
-        an = after_nodes[nid]
-        if list(bn["pos"]) != list(an["pos"]):
-            pos_patches.append({"op": "set_pos", "graph": graph_name, "id": nid, "pos": list(an["pos"])})
-        # Node meta change (variable rebind, etc.) — only emit for keys the apply
-        # layer can actually act on. Others are silent for now.
-        if bn.get("class") == an.get("class"):
-            cls = an["class"]
-            rebindable = _REBINDABLE_META_KEYS_BY_CLASS.get(cls, ())
-            if rebindable:
-                bm = bn.get("meta", {}) or {}
-                am = an.get("meta", {}) or {}
-                changed = {k: am[k] for k in rebindable
-                           if k in am and bm.get(k) != am[k]}
-                if changed:
-                    meta_patches.append({
-                        "op": "set_node_meta", "graph": graph_name,
-                        "id": nid, "class": cls, "meta": changed,
-                    })
-        for pname, ap in sorted(an["pins"].items()):
-            bpin = bn["pins"].get(pname)
-            if not bpin:
-                continue
-            if bpin.get("default", "") != ap.get("default", ""):
-                default_patches.append({
-                    "op": "set_default", "graph": graph_name,
-                    "id": nid, "pin": pname, "value": ap.get("default", ""),
-                })
-            if bpin.get("default_text", "") != ap.get("default_text", ""):
-                default_patches.append({
-                    "op": "set_default_text", "graph": graph_name,
-                    "id": nid, "pin": pname, "text": ap.get("default_text", ""),
-                })
-            if bpin.get("default_object", "") != ap.get("default_object", ""):
-                default_patches.append({
-                    "op": "set_default_object", "graph": graph_name,
-                    "id": nid, "pin": pname, "object_path": ap.get("default_object", ""),
-                })
-            # P2-B.2: pin metadata depth (advanced/hidden/orphaned/friendly_name).
-            # Emit one consolidated `set_pin_meta` patch per pin when any visual
-            # attribute changed — keeps the patch count modest. Default values
-            # (False / "") are reflected as explicit fields so apply can clear them.
-            pin_meta_changed = {}
-            for key in ("advanced", "hidden", "orphaned"):
-                if bool(bpin.get(key, False)) != bool(ap.get(key, False)):
-                    pin_meta_changed[key] = bool(ap.get(key, False))
-            if bpin.get("friendly_name", "") != ap.get("friendly_name", ""):
-                pin_meta_changed["friendly_name"] = ap.get("friendly_name", "")
-            if pin_meta_changed:
-                pin_meta_patches.append({
-                    "op": "set_pin_meta", "graph": graph_name,
-                    "id": nid, "pin": pname, "fields": pin_meta_changed,
-                })
-
-    def link_key(L):
-        # Include from_idx — links with different multi-link fan-out order are different keys (risk #4).
-        return (tuple(L["from"]), L.get("from_idx", 0), tuple(L["to"]))
-
-    base_links = {link_key(L) for L in base_g.get("links", [])}
-    after_links = {link_key(L) for L in after_g.get("links", [])}
-    new_links = after_links - base_links
-    gone_links = base_links - after_links
-
-    # Carry from_idx in the patch payload — preserves multi-link fan-out determinism.
-    connect_patches = [
-        {"op": "connect", "graph": graph_name, "from": list(f), "from_idx": idx, "to": list(t)}
-        for (f, idx, t) in sorted(new_links)
-    ]
-    disconnect_patches = []
-    for (f, idx, t) in sorted(gone_links):
-        if f[0] in removed or t[0] in removed:
-            continue
-        disconnect_patches.append({
-            "op": "disconnect", "graph": graph_name, "from": list(f), "from_idx": idx, "to": list(t),
-        })
-
+    add_patches, added_default_patches = _diff_added_nodes(
+        graph_name, after_nodes, added,
+    )
+    pos_patches, changed_default_patches, meta_patches, pin_meta_patches = (
+        _diff_common_nodes(graph_name, base_nodes, after_nodes, common)
+    )
+    connect_patches, disconnect_patches = _diff_links(
+        graph_name, base_g, after_g, removed,
+    )
     remove_patches = [
         {"op": "remove_node", "graph": graph_name, "id": nid}
         for nid in sorted(removed)
     ]
 
     return (
-        add_patches + pos_patches + default_patches
+        add_patches
+        + pos_patches
+        + added_default_patches + changed_default_patches
         + pin_meta_patches
         + meta_patches
         + connect_patches + disconnect_patches + remove_patches
