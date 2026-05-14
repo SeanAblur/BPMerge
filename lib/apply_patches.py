@@ -170,217 +170,267 @@ def _resolve(id_map, graph, ir_id):
     return id_map.get((graph, ir_id), ir_id)
 
 
-def _apply_one(bp, p, id_map, use_deferred=False):
-    op = p["op"]
+# Classes whose set_node_meta `function` change is applied by rewriting the cpp
+# CallFunction reference (BreakAllPinLinks → Pins.Empty → AllocateDefaultPins).
+_CALL_FUNCTION_CLASSES = frozenset({
+    "K2Node_CallFunction", "K2Node_CallArrayFunction",
+    "K2Node_CallMaterialParameterCollectionFunction",
+    "K2Node_CommutativeAssociativeBinaryOperator",
+    "K2Node_CallParentFunction", "K2Node_Message",
+})
+
+
+def _validate_set_node_meta_partial(cls, meta):
+    """set_node_meta carries only changed keys → enforce type but not 'required'.
+    Lifted out so the apply layer doesn't import META_SCHEMAS lazily in a hot path.
+    """
+    from .meta_schemas import META_SCHEMAS
+    schema = META_SCHEMAS.get(cls)
+    if schema is None:
+        return
+    typed = set(schema.get("string", [])) | set(schema.get("name_like", []))
+    for k, v in meta.items():
+        if k in typed and v is not None and not isinstance(v, str):
+            raise MetaValidationError(
+                f"{cls}: set_node_meta[{k!r}] must be a string, got {type(v).__name__}"
+            )
+
+
+def _op_add_node(bp, p, id_map, **_):
+    cls = p["class"]
+    meta = p.get("meta", {}) or {}
+    try:
+        validate_meta(cls, meta)
+    except MetaValidationError as ve:
+        raise UnsupportedOp(str(ve))
     graph = p.get("graph", "")
+    actual = _add_node_dispatch(bp, graph, cls, meta, p["pos"])
+    id_map[(graph, p["id"])] = actual
 
-    if op == "add_node":
-        cls = p["class"]
-        meta = p.get("meta", {}) or {}
-        try:
-            validate_meta(cls, meta)
-        except MetaValidationError as ve:
-            raise UnsupportedOp(str(ve))
-        actual = _add_node_dispatch(bp, graph, cls, meta, p["pos"])
-        id_map[(graph, p["id"])] = actual
-        return
 
-    if op == "set_pos":
-        S.set_node_pos(bp, graph, _resolve(id_map, graph, p["id"]),
-                       int(p["pos"][0]), int(p["pos"][1]))
-        return
+def _op_set_pos(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    S.set_node_pos(bp, graph, _resolve(id_map, graph, p["id"]),
+                   int(p["pos"][0]), int(p["pos"][1]))
 
-    if op == "set_default":
-        S.set_pin_default(bp, graph, _resolve(id_map, graph, p["id"]),
-                          unreal.Name(p["pin"]), str(p["value"]))
-        return
 
-    if op == "set_default_object":
-        S.set_pin_default_object(bp, graph, _resolve(id_map, graph, p["id"]),
-                                 unreal.Name(p["pin"]), str(p["object_path"]))
-        return
+def _op_set_default(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    S.set_pin_default(bp, graph, _resolve(id_map, graph, p["id"]),
+                      unreal.Name(p["pin"]), str(p["value"]))
 
-    if op == "set_default_text":
-        S.set_pin_default_text(bp, graph, _resolve(id_map, graph, p["id"]),
-                               unreal.Name(p["pin"]), str(p["text"]))
-        return
 
-    if op == "set_pin_meta":
-        # P2-B.2: visual / pin attribute changes. -1 = leave-alone, 0 = false, 1 = true.
-        fields = p.get("fields", {}) or {}
-        adv  = 1 if fields.get("advanced") else (0 if "advanced" in fields else -1)
-        hid  = 1 if fields.get("hidden")   else (0 if "hidden"   in fields else -1)
-        orph = 1 if fields.get("orphaned") else (0 if "orphaned" in fields else -1)
-        fname = str(fields.get("friendly_name", ""))
-        actual = _resolve(id_map, graph, p["id"])
-        if not S.set_pin_meta(bp, graph, actual, unreal.Name(p["pin"]), adv, hid, orph, fname):
+def _op_set_default_object(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    S.set_pin_default_object(bp, graph, _resolve(id_map, graph, p["id"]),
+                             unreal.Name(p["pin"]), str(p["object_path"]))
+
+
+def _op_set_default_text(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    S.set_pin_default_text(bp, graph, _resolve(id_map, graph, p["id"]),
+                           unreal.Name(p["pin"]), str(p["text"]))
+
+
+def _op_set_pin_meta(bp, p, id_map, **_):
+    # -1 = leave-alone, 0 = false, 1 = true (tri-state so the cpp side can tell
+    # "user wants this off" from "user didn't mention this field").
+    fields = p.get("fields", {}) or {}
+    adv  = 1 if fields.get("advanced") else (0 if "advanced" in fields else -1)
+    hid  = 1 if fields.get("hidden")   else (0 if "hidden"   in fields else -1)
+    orph = 1 if fields.get("orphaned") else (0 if "orphaned" in fields else -1)
+    fname = str(fields.get("friendly_name", ""))
+    graph = p.get("graph", "")
+    actual = _resolve(id_map, graph, p["id"])
+    if not S.set_pin_meta(bp, graph, actual, unreal.Name(p["pin"]), adv, hid, orph, fname):
+        raise UnsupportedOp(f"set_pin_meta failed: {actual}.{p['pin']} fields={fields}")
+
+
+def _op_connect(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    S.connect_pins(
+        bp, graph,
+        _resolve(id_map, graph, p["from"][0]), unreal.Name(p["from"][1]),
+        _resolve(id_map, graph, p["to"][0]), unreal.Name(p["to"][1]),
+    )
+
+
+def _op_disconnect(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    S.disconnect_pins(
+        bp, graph,
+        _resolve(id_map, graph, p["from"][0]), unreal.Name(p["from"][1]),
+        _resolve(id_map, graph, p["to"][0]), unreal.Name(p["to"][1]),
+    )
+
+
+def _op_remove_node(bp, p, id_map, **_):
+    graph = p.get("graph", "")
+    actual = _resolve(id_map, graph, p["id"])
+    S.remove_node(bp, graph, actual)
+    id_map.pop((graph, p["id"]), None)
+
+
+def _op_set_parent_class(bp, p, id_map, **_):
+    if not S.set_blueprint_parent_class(bp, str(p["parent_class"])):
+        raise UnsupportedOp(f"set_parent_class failed for {p['parent_class']!r}")
+
+
+def _op_add_interface(bp, p, id_map, **_):
+    if not S.add_blueprint_interface(bp, str(p["interface"])):
+        raise UnsupportedOp(f"add_interface failed for {p['interface']!r}")
+
+
+def _op_remove_interface(bp, p, id_map, **_):
+    if not S.remove_blueprint_interface(bp, str(p["interface"])):
+        raise UnsupportedOp(f"remove_interface failed for {p['interface']!r}")
+
+
+def _op_set_node_meta(bp, p, id_map, **_):
+    cls = p.get("class", "")
+    meta = p.get("meta", {}) or {}
+    try:
+        _validate_set_node_meta_partial(cls, meta)
+    except MetaValidationError as ve:
+        raise UnsupportedOp(str(ve))
+    graph = p.get("graph", "")
+    actual = _resolve(id_map, graph, p["id"])
+    if cls in ("K2Node_VariableGet", "K2Node_VariableSet") and "variable" in meta:
+        owner = str(meta.get("variable_class", "Self"))
+        if not S.set_variable_node_reference_by_class(
+                bp, graph, actual, unreal.Name(meta["variable"]), owner):
             raise UnsupportedOp(
-                f"set_pin_meta failed: {actual}.{p['pin']} fields={fields}"
+                f"set_variable_node_reference_by_class returned false for "
+                f"{cls} {actual} → {meta['variable']!r} (owner={owner})"
             )
         return
+    if cls in _CALL_FUNCTION_CLASSES and "function" in meta:
+        full = str(meta["function"])
+        idx = full.rfind(".")
+        if idx < 0:
+            raise UnsupportedOp(f"set_node_meta {cls}: meta.function malformed: {full}")
+        class_path = full[:idx]
+        func_name = unreal.Name(full[idx + 1:])
+        if not S.set_call_function_reference(bp, graph, actual, class_path, func_name):
+            raise UnsupportedOp(
+                f"set_call_function_reference returned false for {cls} {actual} → {full}"
+            )
+        return
+    raise UnsupportedOp(f"set_node_meta unsupported for class {cls!r} (meta={meta})")
 
-    if op == "connect":
-        S.connect_pins(
-            bp, graph,
-            _resolve(id_map, graph, p["from"][0]), unreal.Name(p["from"][1]),
-            _resolve(id_map, graph, p["to"][0]), unreal.Name(p["to"][1]),
+
+# add_graph delegates per `kind` field — function / delegate / macro use different cpp entry points.
+_ADD_GRAPH_HELPERS = {
+    "function": "add_function_graph",
+    "delegate": "add_event_dispatcher",
+    "macro":    "add_macro_graph",
+}
+
+
+def _op_add_graph(bp, p, id_map, **_):
+    kind = p.get("kind", "function")
+    helper_attr = _ADD_GRAPH_HELPERS.get(kind)
+    if helper_attr is None:
+        raise UnsupportedOp(
+            f"add_graph kind '{kind}' not supported (function/delegate/macro only)"
+        )
+    getattr(S, helper_attr)(bp, unreal.Name(p["graph"]))
+
+
+def _op_remove_graph(bp, p, id_map, **_):
+    # The patch may not carry kind info — try each helper in turn.
+    graph_name = unreal.Name(p["graph"])
+    if S.remove_function_graph(bp, graph_name):
+        return
+    if S.remove_macro_graph(bp, graph_name):
+        return
+    S.remove_event_dispatcher(bp, graph_name)
+
+
+def _op_add_variable(bp, p, id_map, *, use_deferred, **_):
+    helper = S.add_variable_typed_deferred if use_deferred else S.add_variable_typed
+    helper(
+        bp, unreal.Name(p["name"]),
+        str(p["category"]),
+        str(p.get("subobject", "")),
+        str(p.get("default", "")),
+    )
+
+
+def _op_remove_variable(bp, p, id_map, **_):
+    S.remove_variable_generic(bp, unreal.Name(p["name"]))
+
+
+def _op_set_variable_default(bp, p, id_map, **_):
+    S.set_variable_default(bp, unreal.Name(p["name"]), str(p["default"]))
+
+
+def _op_rename_variable(bp, p, id_map, **_):
+    S.rename_variable(bp, unreal.Name(p["old"]), unreal.Name(p["new"]))
+
+
+def _op_add_widget(bp, p, id_map, **_):
+    cls = p.get("class", "")
+    if not cls:
+        unreal.log_error(
+            f"add_widget: empty class for widget {p.get('name', '?')!r} — skipping"
         )
         return
+    # Full path (`/Script/UMG.Button` or `/Game/.../W_X.W_X_C`) used as-is;
+    # short-name (legacy IR) gets the built-in UMG prefix.
+    cls_path = cls if cls.startswith("/") else f"/Script/UMG.{cls}"
+    S.add_widget(bp, unreal.Name(p["name"]), cls_path, unreal.Name(p.get("parent", "")))
 
-    if op == "disconnect":
-        S.disconnect_pins(
-            bp, graph,
-            _resolve(id_map, graph, p["from"][0]), unreal.Name(p["from"][1]),
-            _resolve(id_map, graph, p["to"][0]), unreal.Name(p["to"][1]),
-        )
-        return
 
-    if op == "remove_node":
-        actual = _resolve(id_map, graph, p["id"])
-        S.remove_node(bp, graph, actual)
-        if (graph, p["id"]) in id_map:
-            del id_map[(graph, p["id"])]
-        return
+def _op_remove_widget(bp, p, id_map, **_):
+    S.remove_widget(bp, unreal.Name(p["name"]))
 
-    # ---- P2-A: class settings + node meta rebind ----
-    if op == "set_parent_class":
-        if not S.set_blueprint_parent_class(bp, str(p["parent_class"])):
-            raise UnsupportedOp(f"set_parent_class failed for {p['parent_class']!r}")
-        return
 
-    if op == "add_interface":
-        if not S.add_blueprint_interface(bp, str(p["interface"])):
-            raise UnsupportedOp(f"add_interface failed for {p['interface']!r}")
-        return
+def _op_set_widget_property(bp, p, id_map, **_):
+    S.set_widget_property(bp, unreal.Name(p["widget"]),
+                          unreal.Name(p["property"]), str(p["value"]))
 
-    if op == "remove_interface":
-        if not S.remove_blueprint_interface(bp, str(p["interface"])):
-            raise UnsupportedOp(f"remove_interface failed for {p['interface']!r}")
-        return
 
-    if op == "set_node_meta":
-        # Currently only variable rebind (K2Node_VariableGet/Set) is supported.
-        cls = p.get("class", "")
-        meta = p.get("meta", {}) or {}
-        # Validate first — catches typos like meta={"variabel": "X"} cleanly.
-        try:
-            # set_node_meta carries a partial meta dict (only the changed keys),
-            # so use a relaxed validation that only enforces type, not "required".
-            for k, v in meta.items():
-                schema = __import__("lib.meta_schemas", fromlist=["META_SCHEMAS"]).META_SCHEMAS.get(cls)
-                if schema is None:
-                    break
-                if k in (set(schema.get("string", [])) | set(schema.get("name_like", []))):
-                    if v is not None and not isinstance(v, str):
-                        raise MetaValidationError(
-                            f"{cls}: set_node_meta[{k!r}] must be a string, got {type(v).__name__}"
-                        )
-        except MetaValidationError as ve:
-            raise UnsupportedOp(str(ve))
-        actual = _resolve(id_map, graph, p["id"])
-        if cls in ("K2Node_VariableGet", "K2Node_VariableSet") and "variable" in meta:
-            owner = str(meta.get("variable_class", "Self"))
-            if not S.set_variable_node_reference_by_class(
-                    bp, graph, actual, unreal.Name(meta["variable"]), owner):
-                raise UnsupportedOp(
-                    f"set_variable_node_reference_by_class returned false for "
-                    f"{cls} {actual} → {meta['variable']!r} (owner={owner})"
-                )
-            return
-        # P2-Z: K2Node_CallFunction (and subclasses) — function reference rewrite.
-        callfn_classes = (
-            "K2Node_CallFunction", "K2Node_CallArrayFunction",
-            "K2Node_CallMaterialParameterCollectionFunction",
-            "K2Node_CommutativeAssociativeBinaryOperator",
-            "K2Node_CallParentFunction", "K2Node_Message",
-        )
-        if cls in callfn_classes and "function" in meta:
-            full = str(meta["function"])
-            idx = full.rfind(".")
-            if idx < 0:
-                raise UnsupportedOp(f"set_node_meta {cls}: meta.function malformed: {full}")
-            class_path = full[:idx]
-            func_name = unreal.Name(full[idx + 1:])
-            if not S.set_call_function_reference(bp, graph, actual, class_path, func_name):
-                raise UnsupportedOp(
-                    f"set_call_function_reference returned false for {cls} {actual} → {full}"
-                )
-            return
-        raise UnsupportedOp(f"set_node_meta unsupported for class {cls!r} (meta={meta})")
+def _op_set_widget_slot_property(bp, p, id_map, **_):
+    S.set_widget_slot_property(bp, unreal.Name(p["widget"]),
+                               unreal.Name(p["property"]), str(p["value"]))
 
-    # Graph add/remove (function + delegate + macro).
-    if op == "add_graph":
-        kind = p.get("kind", "function")
-        if kind == "function":
-            S.add_function_graph(bp, unreal.Name(p["graph"]))
-            return
-        if kind == "delegate":
-            S.add_event_dispatcher(bp, unreal.Name(p["graph"]))
-            return
-        if kind == "macro":
-            S.add_macro_graph(bp, unreal.Name(p["graph"]))
-            return
-        raise UnsupportedOp(f"add_graph kind '{kind}' not supported (function/delegate/macro only)")
 
-    if op == "remove_graph":
-        # The patch may not carry kind info — try each helper in turn.
-        graph_name = unreal.Name(p["graph"])
-        if S.remove_function_graph(bp, graph_name):
-            return
-        if S.remove_macro_graph(bp, graph_name):
-            return
-        S.remove_event_dispatcher(bp, graph_name)
-        return
+# Op dispatch table — adding a new op is a one-line entry, no new branch.
+# Each handler takes (bp, patch, id_map, *, use_deferred) and raises UnsupportedOp
+# (soft-skip path) or any other Exception (hard fail).
+_OP_HANDLERS = {
+    "add_node":                  _op_add_node,
+    "set_pos":                   _op_set_pos,
+    "set_default":               _op_set_default,
+    "set_default_object":        _op_set_default_object,
+    "set_default_text":          _op_set_default_text,
+    "set_pin_meta":              _op_set_pin_meta,
+    "connect":                   _op_connect,
+    "disconnect":                _op_disconnect,
+    "remove_node":               _op_remove_node,
+    "set_parent_class":          _op_set_parent_class,
+    "add_interface":             _op_add_interface,
+    "remove_interface":          _op_remove_interface,
+    "set_node_meta":             _op_set_node_meta,
+    "add_graph":                 _op_add_graph,
+    "remove_graph":              _op_remove_graph,
+    "add_variable":              _op_add_variable,
+    "remove_variable":           _op_remove_variable,
+    "set_variable_default":      _op_set_variable_default,
+    "rename_variable":           _op_rename_variable,
+    "add_widget":                _op_add_widget,
+    "remove_widget":             _op_remove_widget,
+    "set_widget_property":       _op_set_widget_property,
+    "set_widget_slot_property":  _op_set_widget_slot_property,
+}
 
-    # Variables (v3).
-    if op == "add_variable":
-        helper = S.add_variable_typed_deferred if use_deferred else S.add_variable_typed
-        helper(
-            bp, unreal.Name(p["name"]),
-            str(p["category"]),
-            str(p.get("subobject", "")),
-            str(p.get("default", "")),
-        )
-        return
 
-    if op == "remove_variable":
-        S.remove_variable_generic(bp, unreal.Name(p["name"]))
-        return
-
-    if op == "set_variable_default":
-        S.set_variable_default(bp, unreal.Name(p["name"]), str(p["default"]))
-        return
-
-    if op == "rename_variable":
-        S.rename_variable(bp, unreal.Name(p["old"]), unreal.Name(p["new"]))
-        return
-
-    # Widgets (v4) — when class is a full path (`/Script/UMG.Button` or `/Game/.../W_X.W_X_C`)
-    # use it as-is; for short-name (legacy IR) compatibility, assume built-in UMG.
-    if op == "add_widget":
-        cls = p.get("class", "")
-        if not cls:
-            unreal.log_error(f"add_widget: empty class for widget {p.get('name', '?')!r} — skipping")
-            return
-        cls_path = cls if cls.startswith("/") else f"/Script/UMG.{cls}"
-        S.add_widget(bp, unreal.Name(p["name"]), cls_path, unreal.Name(p.get("parent", "")))
-        return
-
-    if op == "remove_widget":
-        S.remove_widget(bp, unreal.Name(p["name"]))
-        return
-
-    if op == "set_widget_property":
-        S.set_widget_property(bp, unreal.Name(p["widget"]),
-                              unreal.Name(p["property"]), str(p["value"]))
-        return
-
-    if op == "set_widget_slot_property":
-        S.set_widget_slot_property(bp, unreal.Name(p["widget"]),
-                                   unreal.Name(p["property"]), str(p["value"]))
-        return
-
-    raise UnsupportedOp(f"unsupported op: {op}")
+def _apply_one(bp, p, id_map, use_deferred=False):
+    handler = _OP_HANDLERS.get(p["op"])
+    if handler is None:
+        raise UnsupportedOp(f"unsupported op: {p['op']}")
+    handler(bp, p, id_map, use_deferred=use_deferred)
 
 
 # =====================================================================
