@@ -179,145 +179,177 @@ def _detect_remove_var_vs_use(patches_a, removed_vars_b, removed_side, used_side
     return out
 
 
+# Common-key conflict dispatch — `op` → conflict reason when `_patch_value`s differ.
+# Ops not in this dict (connect / disconnect / remove_* / add_interface / remove_interface)
+# dedup whenever keys match: same key on both sides = same intent, just include once.
+_COMMON_KEY_CLASH_REASON = {
+    "add_node":                  "add_id_collision",
+    "set_pos":                   "pos_clash",
+    "set_default":               "default_clash",
+    "set_default_object":        "default_clash",
+    "set_default_text":          "default_clash",
+    "add_graph":                 "graph_kind_clash",
+    "add_variable":              "var_type_clash",
+    "rename_variable":           "var_rename_clash",
+    "set_variable_default":      "var_default_clash",
+    "add_widget":                "widget_class_clash",
+    "set_widget_property":       "widget_prop_clash",
+    "set_widget_slot_property":  "widget_prop_clash",
+    "set_parent_class":          "parent_class_clash",
+    "set_node_meta":             "node_meta_clash",
+    "set_pin_meta":              "pin_meta_clash",
+}
+
+# Cross-pass: ops that touch a target node — flagged when the other side removes it.
+_REMOVE_VS_MODIFY_OPS = frozenset({
+    "set_pos", "set_default", "set_default_object", "set_default_text",
+    "set_node_meta", "set_pin_meta",
+})
+_REMOVE_VS_LINK_OPS = frozenset({"connect", "disconnect"})
+
+
+def _apply_cross_rename_rewrite(patches_o, patches_t):
+    """Rewrite each side's variable references using the OTHER side's renames.
+    git's rename-detection equivalent: if ours renames A→B, theirs's `Get(A)` is
+    silently rebound to `Get(B)` before conflict scanning.
+    """
+    rename_map_o = {p["old"]: p["new"] for p in patches_o if p.get("op") == "rename_variable"}
+    rename_map_t = {p["old"]: p["new"] for p in patches_t if p.get("op") == "rename_variable"}
+    return (
+        _apply_rename_rewrite(patches_o, rename_map_t),
+        _apply_rename_rewrite(patches_t, rename_map_o),
+    )
+
+
+def _collect_semantic_conflicts(patches_o, patches_t):
+    """remove_variable vs var-use detection (no auto-fix).
+    Returns (conflicts, keys_o, keys_t) — keys_X are patch keys to exclude from `merged`.
+    """
+    removed_vars_o = {p["name"] for p in patches_o if p.get("op") == "remove_variable"}
+    removed_vars_t = {p["name"] for p in patches_t if p.get("op") == "remove_variable"}
+
+    sem_t = _detect_remove_var_vs_use(patches_t, removed_vars_o, "ours", "theirs")
+    sem_o = _detect_remove_var_vs_use(patches_o, removed_vars_t, "theirs", "ours")
+
+    keys_t = {_key_for(c["theirs"]) for c in sem_t
+              if isinstance(c.get("theirs"), dict) and "op" in c["theirs"]}
+    keys_o = {_key_for(c["ours"]) for c in sem_o
+              if isinstance(c.get("ours"), dict) and "op" in c["ours"]}
+    return sem_t + sem_o, keys_o, keys_t
+
+
+def _index_by_key(patches):
+    """Group patches by `_key_for` → list, preserving input order within each bucket."""
+    by_key = {}
+    for p in patches:
+        by_key.setdefault(_key_for(p), []).append(p)
+    return by_key
+
+
+def _resolve_common_keys(by_key_o, by_key_t):
+    """Reconcile keys present on both sides: dedup when equivalent, conflict when not.
+
+    Uses `_COMMON_KEY_CLASH_REASON` so adding a new clash-capable op is a one-line
+    table entry — no new if/elif branch.
+    """
+    merged = []
+    conflicts = []
+    for k in set(by_key_o) & set(by_key_t):
+        po = by_key_o[k][0]
+        pt = by_key_t[k][0]
+        reason = _COMMON_KEY_CLASH_REASON.get(po["op"])
+        if reason is None:
+            # Dedup-only ops (connect/disconnect/remove_*/add_interface/remove_interface):
+            # same key on both sides means same intent — include once.
+            merged.append(po)
+            continue
+        if _patch_value(po) == _patch_value(pt):
+            merged.append(po)
+        else:
+            conflicts.append({"reason": reason, "key": k, "ours": po, "theirs": pt})
+    return merged, conflicts
+
+
+def _check_remove_vs_op(p, removed_other, removed_side, op_side):
+    """One-side check: is `p` modifying / linking a node the other side removed?
+
+    Returns a conflict dict (or None). `removed_side`/`op_side` label which is "ours"
+    vs "theirs" so the caller's dict gets the right keys for downstream HTML diff.
+    """
+    op = p["op"]
+    g = p.get("graph", "")
+    if op in _REMOVE_VS_MODIFY_OPS and (g, p["id"]) in removed_other:
+        return {
+            "reason": f"remove_vs_modify ({removed_side} removed, {op_side} modified)",
+            op_side: p,
+            removed_side: {"op": "remove_node", "graph": g, "id": p["id"]},
+        }
+    if op in _REMOVE_VS_LINK_OPS:
+        from_hit = (g, p["from"][0]) in removed_other
+        to_hit = (g, p["to"][0]) in removed_other
+        if from_hit or to_hit:
+            victim = p["from"][0] if from_hit else p["to"][0]
+            return {
+                "reason": f"remove_vs_link ({removed_side} removed endpoint)",
+                op_side: p,
+                removed_side: {"op": "remove_node", "graph": g, "id": victim},
+            }
+    return None
+
+
+def _detect_remove_vs_cross(patches_o, patches_t):
+    """Find remove_vs_modify / remove_vs_link conflicts across both sides.
+
+    Returns (conflicts, keys_o, keys_t). keys_X are the side-specific patch keys
+    that must be dropped from `merged` so apply doesn't reference removed nodes.
+    """
+    removed_o = {(p.get("graph", ""), p["id"]) for p in patches_o if p["op"] == "remove_node"}
+    removed_t = {(p.get("graph", ""), p["id"]) for p in patches_t if p["op"] == "remove_node"}
+
+    conflicts = []
+    keys_o = set()
+    keys_t = set()
+
+    for p in patches_t:
+        c = _check_remove_vs_op(p, removed_o, "ours", "theirs")
+        if c:
+            conflicts.append(c)
+            keys_t.add(_key_for(p))
+
+    for p in patches_o:
+        c = _check_remove_vs_op(p, removed_t, "theirs", "ours")
+        if c:
+            conflicts.append(c)
+            keys_o.add(_key_for(p))
+
+    return conflicts, keys_o, keys_t
+
+
 def merge_patches(patches_o, patches_t):
     """3-way merge result: (merged_patches, conflicts).
 
     Each conflict: {"reason": "...", "ours": <patch>, "theirs": <patch>}
 
-    Semantic conflict handling (P1):
-      - rename_var_vs_var_use: one side renames A→B + the other adds K2Node_VariableGet(A) →
-        auto-fix (rewrite the other side's patch meta.variable to B). Same idea as git's rename detection.
-      - remove_var_vs_var_use: one side removes A + the other uses A → conflict (no auto-fix).
+    Pipeline:
+      1. Cross-rename rewrite — git-style rename detection on variable refs.
+      2. Semantic conflicts — remove_variable vs var-use (no auto-fix).
+      3. Common-key reconcile — dedup or conflict per `_COMMON_KEY_CLASH_REASON`.
+      4. Include one-sided patches (the other key set didn't touch them).
+      5. Cross-pass remove_vs_modify / remove_vs_link.
+      6. Drop conflicted patch keys from `merged` so apply doesn't reference
+         nodes the other side removed.
     """
-    # Semantic step 1: cross-side rename auto-rewrite.
-    rename_map_o = {p["old"]: p["new"] for p in patches_o if p.get("op") == "rename_variable"}
-    rename_map_t = {p["old"]: p["new"] for p in patches_t if p.get("op") == "rename_variable"}
-    patches_o = _apply_rename_rewrite(patches_o, rename_map_t)  # theirs rename → ours use
-    patches_t = _apply_rename_rewrite(patches_t, rename_map_o)  # ours rename → theirs use
+    patches_o, patches_t = _apply_cross_rename_rewrite(patches_o, patches_t)
 
-    # Semantic step 2: remove_variable vs use (against post-rewrite patches).
-    removed_vars_o = {p["name"] for p in patches_o if p.get("op") == "remove_variable"}
-    removed_vars_t = {p["name"] for p in patches_t if p.get("op") == "remove_variable"}
+    sem_conflicts, sem_keys_o, sem_keys_t = _collect_semantic_conflicts(patches_o, patches_t)
 
-    by_key_o = {}
-    by_key_t = {}
-    for p in patches_o:
-        by_key_o.setdefault(_key_for(p), []).append(p)
-    for p in patches_t:
-        by_key_t.setdefault(_key_for(p), []).append(p)
+    by_key_o = _index_by_key(patches_o)
+    by_key_t = _index_by_key(patches_t)
+    common_keys = set(by_key_o) & set(by_key_t)
 
-    merged = []
-    conflicts = []
-    # Track patch keys that became conflicts — those patches must NOT end up in `merged`,
-    # otherwise apply will reference nodes that the conflicting other-side op removed/changed,
-    # producing verify failures (e.g. set_pos on a node that ours removed).
-    conflicted_keys_o = set()
-    conflicted_keys_t = set()
+    merged, key_conflicts = _resolve_common_keys(by_key_o, by_key_t)
 
-    # Add semantic conflicts (no auto-fix).
-    sem_conflicts_t = _detect_remove_var_vs_use(patches_t, removed_vars_o, "ours", "theirs")
-    sem_conflicts_o = _detect_remove_var_vs_use(patches_o, removed_vars_t, "theirs", "ours")
-    for c in sem_conflicts_t:
-        if isinstance(c.get("theirs"), dict) and "op" in c["theirs"]:
-            conflicted_keys_t.add(_key_for(c["theirs"]))
-    for c in sem_conflicts_o:
-        if isinstance(c.get("ours"), dict) and "op" in c["ours"]:
-            conflicted_keys_o.add(_key_for(c["ours"]))
-    conflicts.extend(sem_conflicts_t)
-    conflicts.extend(sem_conflicts_o)
-
-    # 1. C1 / C2 / dedup: same key on both sides.
-    common_keys = set(by_key_o.keys()) & set(by_key_t.keys())
-    for k in common_keys:
-        po = by_key_o[k][0]
-        pt = by_key_t[k][0]
-        op = po["op"]
-        # add_node id collision.
-        if op == "add_node":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)  # same node added — dedup
-            else:
-                conflicts.append({
-                    "reason": "add_id_collision",
-                    "key": k,
-                    "ours": po, "theirs": pt,
-                })
-            continue
-        if op == "set_pos":
-            if tuple(po["pos"]) == tuple(pt["pos"]):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "pos_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        if op in ("set_default", "set_default_object", "set_default_text"):
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "default_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        # graph: same-name graph added by both sides — conflict if kinds differ.
-        if op == "add_graph":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "graph_kind_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        # variable: add_variable id collision (different types).
-        if op == "add_variable":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "var_type_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        # variable rename — same old name on both sides but different new names → conflict.
-        if op == "rename_variable":
-            if po["new"] == pt["new"]:
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "var_rename_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        if op == "set_variable_default":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "var_default_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        if op == "add_widget":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "widget_class_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        if op in ("set_widget_property", "set_widget_slot_property"):
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "widget_prop_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        # P2-A class settings.
-        if op == "set_parent_class":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "parent_class_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        if op == "set_node_meta":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "node_meta_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        if op == "set_pin_meta":
-            if _patch_value(po) == _patch_value(pt):
-                merged.append(po)
-            else:
-                conflicts.append({"reason": "pin_meta_clash", "key": k, "ours": po, "theirs": pt})
-            continue
-        # connect / disconnect / remove_node / remove_variable / add_interface / remove_interface
-        # — same key = same meaning. Dedup.
-        merged.append(po)
-
-    # 2. ours-only / theirs-only — include as-is (conflict checks happen separately).
+    # Include one-sided patches as-is — these are non-overlapping changes.
     for k, plist in by_key_o.items():
         if k not in common_keys:
             merged.extend(plist)
@@ -325,58 +357,17 @@ def merge_patches(patches_o, patches_t):
         if k not in common_keys:
             merged.extend(plist)
 
-    # 3. C3, C4: remove_node vs modify/link conflicts on the same (graph, id).
-    removed_o = {(p.get("graph", ""), p["id"]) for p in patches_o if p["op"] == "remove_node"}
-    removed_t = {(p.get("graph", ""), p["id"]) for p in patches_t if p["op"] == "remove_node"}
+    cross_conflicts, cross_keys_o, cross_keys_t = _detect_remove_vs_cross(patches_o, patches_t)
 
-    # remove_vs_modify / remove_vs_link — must match on graph too.
-    # IMPORTANT: any theirs/ours patch that becomes a conflict here must be excluded
-    # from `merged`, otherwise apply will reference a node the other side removed.
-    for p in patches_t:
-        g = p.get("graph", "")
-        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta", "set_pin_meta") and (g, p["id"]) in removed_o:
-            conflicts.append({
-                "reason": "remove_vs_modify (ours removed, theirs modified)",
-                "ours": {"op": "remove_node", "graph": g, "id": p["id"]},
-                "theirs": p,
-            })
-            conflicted_keys_t.add(_key_for(p))
-        if p["op"] in ("connect", "disconnect"):
-            if (g, p["from"][0]) in removed_o or (g, p["to"][0]) in removed_o:
-                victim = p["from"][0] if (g, p["from"][0]) in removed_o else p["to"][0]
-                conflicts.append({
-                    "reason": "remove_vs_link (ours removed endpoint)",
-                    "ours": {"op": "remove_node", "graph": g, "id": victim},
-                    "theirs": p,
-                })
-                conflicted_keys_t.add(_key_for(p))
-    for p in patches_o:
-        g = p.get("graph", "")
-        if p["op"] in ("set_pos", "set_default", "set_default_object", "set_default_text", "set_node_meta", "set_pin_meta") and (g, p["id"]) in removed_t:
-            conflicts.append({
-                "reason": "remove_vs_modify (theirs removed, ours modified)",
-                "ours": p,
-                "theirs": {"op": "remove_node", "graph": g, "id": p["id"]},
-            })
-            conflicted_keys_o.add(_key_for(p))
-        if p["op"] in ("connect", "disconnect"):
-            if (g, p["from"][0]) in removed_t or (g, p["to"][0]) in removed_t:
-                victim = p["from"][0] if (g, p["from"][0]) in removed_t else p["to"][0]
-                conflicts.append({
-                    "reason": "remove_vs_link (theirs removed endpoint)",
-                    "ours": p,
-                    "theirs": {"op": "remove_node", "graph": g, "id": victim},
-                })
-                conflicted_keys_o.add(_key_for(p))
-
-    # Now drop conflicted patches from `merged`. We can't track which side a merged
-    # patch came from after step 2 (po vs pt deduped), so any patch whose key matches
-    # a conflict on either side is excluded.
-    if conflicted_keys_o or conflicted_keys_t:
-        all_conflicted = conflicted_keys_o | conflicted_keys_t
+    # Conflicted patches must NOT remain in `merged` — apply would otherwise reference
+    # nodes the other side removed (verify failure on set_pos against a gone node, etc.).
+    # Step 4 collapses po/pt into one entry so we can't tell sides apart anymore; drop
+    # by key regardless of source.
+    all_conflicted = sem_keys_o | sem_keys_t | cross_keys_o | cross_keys_t
+    if all_conflicted:
         merged = [p for p in merged if _key_for(p) not in all_conflicted]
 
-    return sort_patches(merged), conflicts
+    return sort_patches(merged), sem_conflicts + key_conflicts + cross_conflicts
 
 
 # Apply-order ranks. Lower rank applies first. Patches at the same rank tie-break
