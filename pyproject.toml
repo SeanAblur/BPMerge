@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bp-merge"
-version = "0.1.0"
+version = "0.2.0"
 description = "Deterministic 3-way merge for Unreal Engine 5.2 Blueprints"
 readme = "README.md"
 license = { file = "LICENSE" }

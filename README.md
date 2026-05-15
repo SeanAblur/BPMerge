@@ -13,7 +13,7 @@ Performs semantic merges of `.uasset` Blueprint files by extracting an intermedi
 - [Output](#output) / [Failure handling](#failure-handling) / [Troubleshooting](#troubleshooting)
 - [Architecture](#architecture) — layered map + "where do I add a new ___?" table
 - [IR Spec](#ir-spec) → [`docs/ir_spec.md`](docs/ir_spec.md)
-- [Testing](#testing) — 56 unit cases + integration scenarios
+- [Testing](#testing) — 103 unit cases + integration scenarios
 - [Limitations](#limitations) / [Extension guide](#extension-guide--adding-a-k2node-class) → [`docs/extending.md`](docs/extending.md)
 - [Roadmap & AI integration](#roadmap--ai-integration) — where AI fits (conflict resolution, not auto-merge)
 - [Development notes](#development-notes) — historical fixes that shaped this release
@@ -26,11 +26,11 @@ Three checkpoints from "is this thing real" to "I just merged a BP":
 ### 5-minute sanity check (no UE, no cpp build)
 
 ```bash
-git clone <this repo> && cd bp-merge
+git clone https://github.com/SeanAblur/bp-merge.git && cd bp-merge
 python -m unittest discover -s tests/unit
 ```
 
-Expected: `Ran 61 tests in 0.0Xs   OK`. This exercises the pure-Python merge logic — diff, conflict rules, rename rewrite, multi-link, HTML diff, K2Node dispatch soft-skip, JSON IR canonicalization, and merge3 fix sentinels. If this fails, your Python install is the problem; the rest of the package won't help yet.
+Expected: `Ran 103 tests in 0.0Xs   OK`. This exercises the pure-Python merge logic — diff, conflict rules, rename rewrite, multi-link, HTML diff, K2Node dispatch soft-skip, JSON IR canonicalization, and merge3 fix sentinels. If this fails, your Python install is the problem; the rest of the package won't help yet.
 
 ### ~30 minutes — first cpp build
 
@@ -362,7 +362,7 @@ SUPPORT  ── not in the runtime path.
 
 ## IR Spec
 
-See [`docs/ir_spec.md`](docs/ir_spec.md) for the v4 IR — graph structures, patch op types, conflict reasons, GUID-based rename detection, and round-trip semantics.
+See [`docs/ir_spec.md`](docs/ir_spec.md) for the v5 IR — graph structures, patch op types, conflict reasons, GUID-based rename detection, and round-trip semantics.
 
 ## Testing
 
@@ -374,12 +374,17 @@ The pure-Python core (`lib/diff_ir.py`, `lib/merge3.py`, `lib/html_diff.py`) shi
 python -m unittest discover -s tests/unit -v
 ```
 
-**Coverage: 61 cases**
+**Coverage: 103 cases**
 
 | File | Cases | What's verified |
 |---|---|---|
 | `test_diff_ir.py` | 19 | empty diff, add/remove node, set_pos, pin defaults (string/text/object), connect/disconnect, multi-link `from_idx`, dead-endpoint disconnect suppression, variable add/remove/rename via GUID, widget add + property + slot property, function-graph auto Entry/Result suppression, remove_graph |
 | `test_merge3.py` | 18 | dedup of identical changes, disjoint merges, **all 12 conflict rules** (`add_id_collision`, `pos_clash`, `default_clash`, `graph_kind_clash`, `var_type_clash`, `var_rename_clash`, `var_default_clash`, `widget_class_clash`, `widget_prop_clash`, `remove_vs_modify`, `remove_vs_link`, `remove_var_vs_var_use`), rename auto-rewrite of variable refs (cross-side), apply-order monotonicity |
+| `test_meta_schemas.py` | 15 | per-K2Node required-key + value-shape validation; raises `UnsupportedOp` on schema violations (missing key, wrong type, empty value, unknown class) |
+| `test_p2a_class_settings.py` | 11 | parent class change emits `set_parent_class`; interface add/remove; variable rebind cascade; apply order: `set_parent_class` → `set_node_meta` → `remove_variable`; disconnect → set_node_meta → connect ordering |
+| `test_p2b_pin_meta.py` | 7 | `advanced` / `hidden` / `orphaned` / `friendly_name` pin metadata; `set_pin_meta` op; `pin_meta_clash` conflict; no-change produces no patch |
+| `test_p2c_guid_match.py` | 6 | GUID-based node identity fallback; same-GUID different-id rewrite; links rewritten alongside nodes; collision with existing id skipped |
+| `test_p2z_residual.py` | 3 | same-id `K2Node_CallFunction` function-ref rewrite via `set_node_meta`; connect matcher accepts plain (from, to) match when `from_idx` shifts; clearing `default_object` emits an empty-path patch |
 | `test_html_diff.py` | 4 | empty render, patches table, conflict block, variables panel |
 | `test_extract_ir.py` | 6 | JSON IR deserialization, link-list canonical sort, empty/zero-guid drop, missing-section defaults, `ir_to_json` round-trip |
 | `test_longtail_k2node_skip.py` | 3 | every supported K2Node class dispatches without `UnsupportedOp` (regression sentinel); long-tail unsupported classes (`PromotableOperator`, `MakeArray`, `CreateWidget`, `Timeline`, etc.) hit the soft-skip path and continue without crashing the merge |
@@ -434,7 +439,7 @@ Run via `UnrealEditor-Cmd.exe <YourProject>.uproject -ExecutePythonScript=tests/
 
 ## Extension guide — adding a K2Node class
 
-The supported K2Node set is intentionally bounded (~22 classes, see Limitations). UE has dozens of K2Node subclasses and projects vary in which ones they need. Rather than chasing the long tail, this package documents the pattern so users add the classes they need.
+The supported K2Node set is intentionally bounded (34 classes, see Limitations). UE has dozens of K2Node subclasses and projects vary in which ones they need. Rather than chasing the long tail, this package documents the pattern so users add the classes they need.
 
 To add a new K2Node class — say `K2Node_FooBar`:
 

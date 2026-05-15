@@ -1,9 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.2.0 — 2026-05-15
 
 **(b) Self-path normalization — staging-path independence (mass-scan validated 484 WidgetBlueprints):**
-- 5 random WidgetBlueprints + LY_RenderModal in self-merge (base = ours = theirs binary identical) initially produced 22 patches + 22 conflicts on the larger 600KB samples — IR was non-deterministic across staging directories.
+- 5 random WidgetBlueprints in self-merge (base = ours = theirs binary identical) initially produced 22 patches + 22 conflicts on the larger 600KB samples — IR was non-deterministic across staging directories.
 - Root cause: 4 IR fields embed the BP's own staging path:
   - `K2Node_CallFunction.meta.function` — BP-internal calls owner = BP's `SKEL_*_C` class.
   - `K2Node_DynamicCast.meta.target_class` — when casting to the BP's own type.
