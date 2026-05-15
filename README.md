@@ -1,4 +1,4 @@
-# bp-merge
+# BPMerge
 
 **v0.1.0** — Deterministic 3-way merge for Unreal Engine 5.2.1 Blueprints.
 
@@ -26,7 +26,7 @@ Three checkpoints from "is this thing real" to "I just merged a BP":
 ### 5-minute sanity check (no UE, no cpp build)
 
 ```bash
-git clone https://github.com/SeanAblur/bp-merge.git && cd bp-merge
+git clone https://github.com/SeanAblur/BPMerge.git && cd BPMerge
 python -m unittest discover -s tests/unit
 ```
 
@@ -137,8 +137,8 @@ The module is editor-only (no runtime impact) and additive — your existing mod
 ## Install
 
 ```bash
-git clone https://github.com/SeanAblur/bp-merge.git
-cd bp-merge
+git clone https://github.com/SeanAblur/BPMerge.git
+cd BPMerge
 pip install -e .
 ```
 
