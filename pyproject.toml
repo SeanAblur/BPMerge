@@ -20,7 +20,7 @@ classifiers = [
 ]
 
 [project.urls]
-Repository = "https://github.com/xkdlaldfjtnl/bp-merge"
+Repository = "https://github.com/SeanAblur/bp-merge"
 
 [project.scripts]
 bp-merge = "bp_merge:main"

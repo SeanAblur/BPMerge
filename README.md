@@ -137,7 +137,7 @@ The module is editor-only (no runtime impact) and additive — your existing mod
 ## Install
 
 ```bash
-git clone https://github.com/xkdlaldfjtnl/bp-merge.git
+git clone https://github.com/SeanAblur/bp-merge.git
 cd bp-merge
 pip install -e .
 ```

@@ -45,11 +45,11 @@ class TestClassSettingsDiff(unittest.TestCase):
 
     def test_parent_class_change_emits_set_parent_class(self):
         base = _empty_ir(parent_class="/Script/UMG.UserWidget")
-        after = _empty_ir(parent_class="/Script/Ablur.LYRenderModalBase")
+        after = _empty_ir(parent_class="/Script/MyGame.MyBaseWidget")
         patches = diff_ir(base, after)
         spc = [p for p in patches if p["op"] == "set_parent_class"]
         self.assertEqual(len(spc), 1)
-        self.assertEqual(spc[0]["parent_class"], "/Script/Ablur.LYRenderModalBase")
+        self.assertEqual(spc[0]["parent_class"], "/Script/MyGame.MyBaseWidget")
 
     def test_no_parent_change_emits_no_op(self):
         base = _empty_ir(parent_class="/Script/UMG.UserWidget")
@@ -72,9 +72,9 @@ class TestClassSettingsDiff(unittest.TestCase):
 class TestNodeMetaRebindDiff(unittest.TestCase):
 
     def test_variableget_rename_emits_set_node_meta(self):
-        # Same node id on both sides; meta.variable changes (the LY_RenderModal pattern).
+        # Same node id on both sides; meta.variable changes (the parent-class-change pattern).
         base = _ir_with_var_node("/Script/UMG.UserWidget", "Aspect Ratio")
-        after = _ir_with_var_node("/Script/Ablur.LYRenderModalBase", "AspectRatio")
+        after = _ir_with_var_node("/Script/MyGame.MyBaseWidget", "AspectRatio")
         patches = diff_ir(base, after)
         snm = [p for p in patches if p["op"] == "set_node_meta"]
         self.assertEqual(len(snm), 1)
@@ -96,7 +96,7 @@ class TestApplyOrder(unittest.TestCase):
     def test_canonical_order(self):
         base = _ir_with_var_node("/Script/UMG.UserWidget", "Aspect Ratio")
         base["variables"] = {"Aspect Ratio": {"category": "bool", "subobject": "", "default": ""}}
-        after = _ir_with_var_node("/Script/Ablur.LYRenderModalBase", "AspectRatio")
+        after = _ir_with_var_node("/Script/MyGame.MyBaseWidget", "AspectRatio")
         # No "AspectRatio" var locally — it's inherited from parent.
         patches = diff_ir(base, after)
         ops_in_order = [p["op"] for p in patches]
@@ -129,7 +129,7 @@ class TestApplyOrder(unittest.TestCase):
         after = _ir("AspectRatio", "AspectRatio")
         # Force parent change so set_node_meta can fire (only on common nodes with
         # rebindable meta keys whose value changed).
-        after["class_settings"]["parent_class"] = "/Script/Ablur.LYRenderModalBase"
+        after["class_settings"]["parent_class"] = "/Script/MyGame.MyBaseWidget"
         patches = diff_ir(base, after)
         ops = [p["op"] for p in patches]
         i_disc = ops.index("disconnect") if "disconnect" in ops else -1
